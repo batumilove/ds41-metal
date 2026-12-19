@@ -6,16 +6,25 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <unordered_map>
+#include <memory>
+#include <mutex>
+#include "sampling.hpp"
 
 namespace ds41 {
 
 struct FP8Weight {
+    id<MTLBuffer> meta345=nil;
+    id<MTLBuffer> data78=nil,meta78=nil;
+    id<MTLBuffer> packed = nil;
     id<MTLBuffer> w = nil;
     id<MTLBuffer> s = nil;
     uint32_t N = 0, K = 0;
 };
 
 struct LayerWeights {
+    id<MTLBuffer> view1=nil, view2=nil, view3=nil;
+    uint32_t idx13[384]={}, idx2[384]={};
     int layer_id = 0;
     int compress_ratio = 0;
     bool is_kv_source = false;
@@ -42,6 +51,7 @@ struct LayerWeights {
     id<MTLBuffer> gate_w = nil, gate_bias = nil, gate_bias_vl = nil;
     FP8Weight shared_w1, shared_w2, shared_w3;
     id<MTLBuffer> exp_w1 = nil, exp_s1 = nil;
+    bool gates_paired=false;
     id<MTLBuffer> exp_w3 = nil, exp_s3 = nil;
     id<MTLBuffer> exp_w2 = nil, exp_s2 = nil;
 };
@@ -63,11 +73,310 @@ struct ImageSpanSig {
     }
 };
 
+// Small next-token predictor owned by an existing KV snapshot. It sees
+// only the verifier's top logits and a hash of the preceding suffix. It
+// never stores a completion, sampled answer, RNG state or hidden activations.
+struct TransitionHints {
+    struct Forecast {
+        int32_t id[4] = {-1,-1,-1,-1};
+        float score[4] = {};
+        uint16_t epoch=0, seen=0, agree=0;
+        bool spare=false;
+    };
+    int32_t last_input=-1;
+    uint16_t epoch=0;
+    std::unordered_map<uint64_t, Forecast> table;
+    static constexpr size_t limit=32768;
+    static constexpr int orders[7]={2,3,4,5,7,13,24};
+    void begin(int32_t last) {
+        if(last!=last_input || epoch==65535) {
+            table.clear();
+            epoch=0;
+            last_input=last;
+        }
+        // Reclaim space at request boundaries. Rank live entries
+        // by how often and how recently this exact prompt used them.
+        if(table.size()>limit*7/8){
+            std::vector<std::pair<int32_t,uint64_t>> rank;
+            rank.reserve(table.size());
+            for(const auto& [key,v]:table) {
+                const int age=int(epoch)-int(v.epoch);
+                int value=std::min(16,int(v.agree))*3+std::min(8,int(v.seen))
+                          -std::min(32,age)*2-(v.spare?12:0);
+                rank.emplace_back(value,key);
+            }
+            const size_t n=rank.size()-limit*5/8;
+            std::nth_element(rank.begin(),rank.begin()+n,rank.end());
+            for(size_t i=0;i<n;i++)table.erase(rank[i].second);
+        }
+        ++epoch;
+    }
+    // Hash only generated context, with a separate start-of-generation bit.
+    // Different prompts never share this table. A collision can spoil a
+    // prediction, but the target always checks and samples the actual token.
+    static uint64_t key(const std::vector<int32_t>& gen,const int32_t* ext,int n,int order) {
+        const size_t len=gen.size()+size_t(n);
+        const size_t from=len>size_t(order)?len-order:0;
+        uint64_t h=from?0x70551a42b5431a50ull:0x8f64cd782ea750c9ull;
+        for(size_t j=from;j<len;j++) {
+            const int32_t t=j<gen.size()?gen[j]:ext[j-gen.size()];
+            h=(h^uint32_t(t+1))*0x100000001b3ull;
+        }
+        return h;
+    }
+    void learn(const std::vector<int32_t>& gen,int32_t arg,const float* lg,float temp,bool spare=false,const ScoreIndex* active=nullptr) {
+        if(gen.empty() || uint32_t(arg)>=129280u)return;
+        Forecast x;
+        x.id[0]=arg;
+        x.epoch=epoch;
+        x.spare=spare;
+        // Store FP32 logit differences, not the previous draw. At inference
+        // a private copy of the new request's own RNG selects a proposal.
+        if(lg) {
+            const float hi=lg[arg];
+            if(!std::isfinite(hi))return;
+            const float floor=hi-std::min(8.f, 8.f*std::max(temp,.3f));
+            auto bound=vdupq_n_f32(floor);
+            auto visit=[&](int j){
+                    if(j==arg || !(lg[j]>=floor))return;
+                    const float score=lg[j]-hi;
+                    for(int z=1;z<4;z++)if(x.id[z]<0 || score>x.score[z]) {
+                        for(int y=3;y>z;y--){x.id[y]=x.id[y-1];x.score[y]=x.score[y-1];}
+                        x.score[z]=score;x.id[z]=j;break;
+                    }
+            };
+            if(active && active->available()) {
+                for(uint32_t k=0;k<active->count;k++)visit(int(active->ids[k]));
+            }else for(int i=0;i<129280;i+=16){
+                auto a=vmaxq_f32(vld1q_f32(lg+i),vld1q_f32(lg+i+4));
+                auto b=vmaxq_f32(vld1q_f32(lg+i+8),vld1q_f32(lg+i+12));
+                if(vminvq_u32(vcltq_f32(vmaxq_f32(a,b),bound)))continue;
+                for(int j=i;j<i+16;j++)visit(j);
+            }
+        }
+        for(int order:orders) {
+            if(spare && order<4)continue;
+            x.agree=0;
+            uint64_t h=key(gen,nullptr,0,order);
+            auto it=table.find(h);
+            if(it!=table.end()){
+                x.seen=uint16_t(std::min(65535,1+int(it->second.seen)));
+                if(spare && !it->second.spare) {
+                    if(gen.size()<=size_t(order))break;
+                    continue;
+                }
+                x.agree=uint16_t(std::min(65535,int(it->second.agree)+int(x.id[0]==it->second.id[0])));
+                it->second=x;
+            } else if(table.size()<(spare?limit*3/4:limit)) {
+                x.seen=1;table.emplace(h,x);
+            }
+            if(gen.size()<=size_t(order))break;
+        }
+    }
+    static int32_t pick(const Forecast& f,float temp,float top_p,double u,float& trust) {
+        trust=1.f;
+        if(temp<=1.e-4f || f.id[1]<0)return f.id[0];
+        double p[4]={1.,0.,0.,0.};
+        int count=1;
+        double total=1.;
+        while(count<4 && f.id[count]>=0){
+            p[count]=std::exp(double(f.score[count])/temp);
+            total+=p[count++];
+        }
+        double included=p[0];int keep=1;
+        while(keep<count && included<top_p*total)included+=p[keep++];
+        double t=included*u;
+        for(int i=0;i<keep;i++){
+            if((t-=p[i])<=0. || i+1==keep){trust=float(p[i]/total);return f.id[i];}
+        }
+        return f.id[0];
+    }
+    const Forecast* find(const std::vector<int32_t>& gen,const int32_t* dst,int n,int min_order,int& match) const {
+        size_t len=gen.size()+size_t(n);
+        size_t last=0;
+        for(int j=6;j>=0;--j){
+            const int order=orders[j];
+            const size_t used=std::min(len,size_t(order));
+            if(used==last)continue;
+            last=used;
+            if(order<min_order && used!=len)break;
+            auto it=table.find(key(gen,dst,n,order));
+            if(it==table.end())continue;
+            const Forecast& f=it->second;
+            if(f.spare && (f.epoch==epoch || (used<5 && used!=len)))continue;
+            if(f.epoch==epoch && used<7u)continue;
+            match=used==len?32:int(used);
+            return &f;
+        }
+        return nullptr;
+    }
+    // Combine a verified-context predictor with a fresh neural draft. Short
+    // suffix matches require corroboration. The neural draft remains available
+    // on a miss, and every output still requires a normal verifier evaluation.
+    struct Vote {
+        int32_t token=-1;
+        int length=0;
+        float p=0, reliability=0;
+        bool exact=false;
+    };
+    Vote lookup(const std::vector<int32_t>& gen,const int32_t* dst,int n,
+                float temp,float top_p,double u) const {
+        Vote v;
+        auto f=find(gen,dst,n,2,v.length);
+        if(!f)return v;
+        v.token=pick(*f,temp,top_p,u,v.p);
+        v.exact=v.length==32;
+        int m=v.length;
+        float stable=(float(f->agree)+1.f)/(float(f->seen)+1.f);
+        float a=m==32?.998f:m>=24?.985f:m>=13?.95f:m>=7?.87f:m>=5?.78f:m>=4?.71f:m>=3?.61f:.46f;
+        if(!v.exact)a*=.83f+.17f*stable;
+        if(f->epoch==epoch)a*=.84f;
+        if(f->spare && !v.exact)a*=.90f;
+        v.reliability=a*(.68f+.32f*v.p);
+        return v;
+    }
+    // A one-sided vote for the next token can be quite unreliable. Ask
+    // DSpark to check those short matches before spending verification rows.
+    int run(const std::vector<int32_t>& gen,int32_t* dst,int cap,float temp,float top_p,
+            uint64_t rng,int mode,float gate)const {
+        if(gen.empty() || cap<2 || table.empty())return 0;
+        float cum=1.f,expected=1.f,best=0.f;
+        int pos=0,first=0;
+        for(int i=0;i<cap;i++) {
+            auto v=lookup(gen,dst,i,temp,top_p,temp<=1.e-4f?0.:ds41::next_uniform(rng));
+            if(v.token<0)break;
+            if(!i)first=v.length;
+            if(!i && first<7)return 0;
+            if(i && v.length<5)break;
+            if(i && v.p<.45f && v.length<13)break;
+            dst[i]=v.token;
+            float r=v.reliability;
+            if(v.exact)r=.975f+.025f*r;
+            else if(i>=2 && v.length>=7)r=std::max(r,.945f);
+            else if(i>=1 && v.length>=13)r=std::max(r,.97f);
+            cum*=r;
+            expected+=cum;
+            const float rate=expected/(24.6f+4.04f*float(i+1));
+            if(rate>best){best=rate;pos=i+1;}
+        }
+        if(pos<3 || (first<13 && pos<5) || best<gate)return 0;
+        if(first<24 && (best<gate*1.07f || pos<5))return 0;
+        return pos;
+    }
+    void vote(const std::vector<int32_t>& gen,const int32_t* dst,int count,int cap,
+              float temp,float top_p,uint64_t rng,int mode,Vote* result)const {
+        if(gen.empty() || table.empty())return;
+        int32_t path[11]={};
+        for(int j=0;j<cap;++j){
+            const auto v=lookup(gen,path,j,temp,top_p,temp>1.e-4f?ds41::next_uniform(rng):0.);
+            result[j]=v;
+            if(j<count)path[j]=dst[j];
+            else if(v.token>=0)path[j]=v.token;
+            else break;
+        }
+    }
+    static float adjust(const Vote& v,int32_t id,float ds,int& streak) {
+        if(v.token!=id){
+            streak=0;
+            if(v.length>=7 && v.reliability>.77f)ds*=.88f;
+            return ds;
+        }
+        ++streak;
+        float p=v.reliability;
+        float fraction=p*p*(streak>=2?.92f:.65f);
+        return std::min(.997f,ds+fraction*(1.f-ds));
+    }
+    // A fresh neural draft gives a second source of evidence. Consider
+    // switching to the local predictor at any point of the neural trunk.
+    // Score each continuation in units of expected output per millisecond.
+    // IDs from the current target evaluation remain the sole authority.
+    struct PathChoice {
+        int keep=0, count=0;
+        int32_t tokens[11]={};
+        float gain=0.f;
+    };
+    template<class Latency>
+    PathChoice blend(const std::vector<int32_t>& gen,const int32_t* ids,const float* probs,
+                     int width,int room,int mode,const float* cum,const float* sum,
+                     const Vote* votes,float temp,float top_p,uint64_t rng,
+                     float best_rate,float draft_ms,const Latency& latency)const {
+        PathChoice result;
+        if(gen.empty() || table.empty() || room<2 || epoch<2)return result;
+        constexpr bool loose=false;
+        constexpr bool change=true;
+        int streak=0;
+        int32_t path[11]={};
+        for(int pivot=0;pivot<=width && pivot<room;++pivot) {
+            if(pivot){
+                path[pivot-1]=ids[pivot-1];
+                streak=(votes[pivot-1].token==ids[pivot-1]) ? streak+1 : 0;
+                if(temp>1.e-4f)ds41::next_uniform(rng);
+            }
+            if(cum[pivot]<.20f)break;
+            const Vote& start=votes[pivot];
+            if(start.token<0)continue;
+            if(start.length<5 && (streak<2 || start.length<3))continue;
+            if(streak<1 && start.length<7)continue;
+            if(pivot<width && start.token!=ids[pivot]) {
+                if(!change)continue;
+                if(start.length<7 && (streak<3 || start.length<5))continue;
+            }
+            int matched=streak;
+            float mass=cum[pivot],gain=sum[pivot];
+            uint64_t sampler=rng;
+            bool following=true;
+            for(int i=pivot;i<room;++i) {
+                double u=temp>1.e-4f?ds41::next_uniform(sampler):0.;
+                auto v=following?votes[i]:lookup(gen,path,i,temp,top_p,u);
+                if(v.token<0 || (v.length<4 && !v.exact))break;
+                if(i>pivot && v.length<5 && matched<3)break;
+                float chance=v.reliability;
+                if(following && i<width) {
+                    if(ids[i]==v.token){
+                        ++matched;
+                        chance=std::max(chance,cum[i+1]/std::max(cum[i],1.e-9f));
+                    } else {
+                        if(!change)break;
+                        float neural=cum[i+1]/std::max(cum[i],1.e-9f);
+                        if(neural>.78f && !v.exact)break;
+                        if(v.length<7 && (neural>.48f || matched<2))break;
+                        if(!v.exact)chance*=std::max(.35f,1.f-neural*.75f);
+                        following=false;
+                        matched=0;
+                    }
+                } else {
+                    if(matched<1 && v.length<7 && !v.exact)break;
+                    if(matched>=2 && v.length>=7)chance=std::max(chance,.94f);
+                    else if(matched>=3 && v.length>=5)chance=std::max(chance,.855f);
+                    if(v.length>=13)chance=std::max(chance,.946f);
+                    following=false;
+                }
+                if(v.exact)chance=.985f+.015f*chance;
+                if(loose)chance=1.f-(1.f-chance)*.70f;
+                if(chance<.28f)break;
+                path[i]=v.token;
+                mass*=chance;
+                gain+=mass;
+                const float rate=gain/(draft_ms+float(latency(i+2)));
+                if(rate>best_rate*(loose?1.006f:1.025f) && rate>result.gain) {
+                    result.keep=pivot;result.count=i+1;result.gain=rate;
+                    std::copy_n(path,i+1,result.tokens);
+                }
+                if(mass<.12f)break;
+            }
+        }
+        return result;
+    }
+
+
+};
+
 struct KVSnapshot {
+    std::shared_ptr<TransitionHints> transitions;
     std::vector<int32_t> tokens;
     std::vector<ImageSpanSig> img_sigs;
-    std::vector<uint16_t> win_kv;      // [num_layers * 128 * 512]
-    std::vector<uint16_t> mtp_win_kv;  // [3 * 128 * 512]
+    std::vector<uint16_t> win_kv;      // [num_layers * 256 * 512]
+    std::vector<uint16_t> mtp_win_kv;  // [3 * 256 * 512]
     id<MTLBuffer> comp_kv[4] = {nil, nil, nil, nil};
     id<MTLBuffer> idx_k[4]   = {nil, nil, nil, nil};
     size_t comp_kv_bytes[4]  = {0, 0, 0, 0};
@@ -76,6 +385,8 @@ struct KVSnapshot {
     float r2_sc_st[3][512];
     bool has_mtp_kv = false;
     bool pinned = false;
+    std::string disk_path;   // warm or cold tier file holding this snapshot ("" = memory only)
+    uint64_t used = 0;       // seconds since the epoch of the last save or match
 };
 
 struct EngineConfig {
@@ -88,11 +399,41 @@ struct EngineConfig {
     bool load_vision = true;
     bool ced_prefill = true;
     uint32_t max_seq_len = 131072;
+    // Prefix KV disk tiers. An empty warm directory disables both tiers.
+    std::string kv_warm_dir;
+    std::string kv_cold_dir;
+    uint64_t kv_warm_bytes = 12ULL << 30;
+    uint64_t kv_cold_bytes = 0;          // 0 = no cap
+    uint32_t kv_cold_after_s = 4u * 60u * 60u;
     uint32_t max_chunk = 8192;
     std::vector<int32_t> shortlist_ids;
 };
 
+
 struct DS41Engine {
+    bool prime234(const LayerWeights&,id<MTLBuffer>,unsigned,id<MTLBuffer>,id<MTLBuffer>);
+    id<MTLBuffer> q234=nil,mix234=nil;
+    std::vector<int32_t> slots234=std::vector<int32_t>(129280u,-1);
+
+    id<MTLBuffer> draftQ235=nil,draftMix235=nil;
+    std::vector<int32_t> order235;
+
+    id<MTLBuffer> hi113=nil,side113=nil,rho113=nil,tr113=nil;
+    id<MTLBuffer> z113=nil,bound113=nil,work113=nil,ids113=nil;
+    float radius113=0.f;
+    id<MTLBuffer> scoreIndex=nil;
+    bool scoresIndexed=false;
+    uint32_t short113=0;
+    const ScoreIndex* activeScores(uint32_t slot) const {
+        return scoresIndexed && slot<short113 ? static_cast<const ScoreIndex*>(scoreIndex.contents)+slot : nullptr;
+    }
+    bool failed113=false;
+    bool restore113();
+    id<MTLBuffer> map66=nil,input66=nil,raw66=nil,kv66=nil;
+    uint32_t discarded66=0;
+    int32_t wrong107=-1;
+    id<MTLBuffer> sim107=nil,offset107=nil;
+    bool parallel_top3=true, fast_attention=true;
     EngineConfig cfg;
     MetalCtx mtl;
     SafetensorsRepo repo;
@@ -114,7 +455,13 @@ struct DS41Engine {
     id<MTLBuffer> mtp_conf_proj    = nil; // BF16 [1, 5376]
     id<MTLBuffer> head_w_short = nil;
     id<MTLBuffer> mtp_markov_head_short = nil;
-    id<MTLBuffer> b_short_map = nil;
+    id<MTLBuffer> b_markov_table=nil, b_markov_tags=nil;
+    bool use_markov_table=true;
+    id<MTLBuffer> b_short_map = nil, b_active_map = nil;
+    id<MTLBuffer> head_main[2]={nil,nil}, head_side[2]={nil,nil};
+    bool use_head12=true;
+    uint32_t active_count=0;
+    bool draft_top3=false;
     uint32_t shortlist_size = 0;
     std::vector<uint8_t> in_shortlist;
     std::vector<LayerWeights> mtp_layers;
@@ -141,7 +488,7 @@ struct DS41Engine {
     id<MTLBuffer> b_latent = nil;
     id<MTLBuffer> b_idx_q = nil, b_idx_w = nil;
     id<MTLBuffer> b_idx_scores = nil, b_idx_topk = nil, b_idx_hist = nil;
-    id<MTLBuffer> b_tree_win_kv = nil, b_tree_comp_kv = nil, b_tree_idx_k = nil, b_tree_tmp_idx = nil;
+    id<MTLBuffer> b_tree_comp_kv = nil, b_tree_idx_k = nil, b_tree_tmp_idx = nil;
     id<MTLBuffer> b_eng_in[2] = {nil, nil};
     id<MTLBuffer> b_eng_kv = nil;
     id<MTLBuffer> b_gate_scores = nil;
@@ -178,13 +525,43 @@ struct DS41Engine {
     std::vector<KVSnapshot> kv_snapshots;
     void save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len, bool mtp_seeded, bool pinned = false,
                           const std::vector<ImageSpanSig>* img_sigs = nullptr);
-    uint32_t restore_best_prefix(const std::vector<int32_t>& prompt_ids, bool& out_mtp_seeded,
+    uint32_t restore_best_prefix(const std::vector<int32_t>& prompt_ids, bool& out_mtp_seeded, bool need_mtp,
                                  const std::vector<ImageSpanSig>* img_sigs = nullptr);
     uint32_t find_longest_common_prefix(const std::vector<int32_t>& prompt_ids, uint32_t max_len,
                                         const std::vector<ImageSpanSig>* img_sigs = nullptr) const;
 
     bool init(const EngineConfig& config);
     void reset_kv();
+
+    // Prefix KV disk tiers: warm on a local SSD, cold on a second directory.
+    struct KvDiskEntry {
+        std::vector<int32_t> tokens;
+        bool has_mtp_kv = false;
+        bool cold = false;
+        std::string path;
+        uint64_t bytes = 0;
+        uint64_t used = 0;   // seconds since the epoch of the last store, load or lookup
+    };
+    std::vector<KvDiskEntry> kv_disk_index;
+    std::string kv_fingerprint;
+    bool kv_disk_on = false;
+    uint32_t kv_disk_last = 0;   // tokens restored from disk by the most recent prefix lookup
+    uint32_t kv_window_tokens = 0;
+    std::mutex kv_disk_mu;
+    std::mutex kv_disk_write_mu;
+    std::atomic<int> kv_disk_inflight{0};
+    bool kv_disk_hit_cold = false;
+    void kv_disk_init();
+    void kv_disk_scan_dir(const std::string& dir, bool cold);
+    bool kv_disk_serialize(const KVSnapshot& snap, std::vector<uint8_t>& out) const;
+    bool kv_disk_store(KVSnapshot& snap, bool wait);
+    bool kv_disk_load(size_t idx, KVSnapshot& snap);
+    int kv_disk_find(const std::vector<int32_t>& prompt_ids, uint32_t min_len);
+    void kv_disk_enforce();
+    void kv_disk_spill(KVSnapshot& snap);
+    void kv_disk_flush_all(double budget_s);
+    void kv_disk_wait_idle(double budget_s);
+    void kv_disk_drain(double budget_s);
 
     // Forward M tokens starting at start_pos.
     // If return_all_logits is true (M<=12), computes logits+argmax for all M tokens in b_logits/b_argmax.
@@ -198,15 +575,17 @@ struct DS41Engine {
                     double* gpu_ms_out = nullptr, bool greedy_only = false, int ced_mode = -1,
                     const std::vector<EncodedImageSpan>* image_spans = nullptr,
                     uint32_t prefetch_start = 0, uint32_t prefetch_M = 0,
-                    uint32_t trunk_len = 0);
+                    uint32_t trunk_len = 0, uint32_t leaf_depth = 1);
 
     // Run 3-layer DSpark MTP draft from last accepted token + main_hidden slot -> outputs B_draft token IDs (+ optional top-2 alt0/alt1 for V15 tree speculation).
+    void flush_mtp(uint32_t count, uint32_t start);
     void rollback_r2_tail(uint32_t accepted_idx, bool new_pos_is_odd);
-    void commit_tree_alt(uint32_t alt_idx, int32_t alt_tok, uint32_t alt_pos, uint32_t trunk_len);
+    void commit_tree_alt(uint32_t alt_idx, int32_t alt_tok, uint32_t alt_pos, uint32_t trunk_len, uint32_t leaf_depth);
     void draft_mtp(int32_t last_tok, uint32_t start_pos, uint32_t n_new_mh, uint32_t mh_base_pos,
                    int32_t* out_drafts, float* out_conf = nullptr, double* gpu_ms_out = nullptr,
                    uint32_t B_draft = 5, bool use_shortlist = false,
-                   int32_t* out_alt = nullptr, float* out_alt_prob = nullptr);
+                   int32_t* out_alt = nullptr, float* out_alt_prob = nullptr,
+                   float coupled_temp = 0.f, float top_p = 1.f, uint64_t rng = 0u);
 
     // Sample token from b_logits[slot] (greedy if temperature <= 0, else top-p)
     int32_t sample_logits(uint32_t slot, float temperature, float top_p, uint64_t& rng_state);

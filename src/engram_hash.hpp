@@ -284,9 +284,9 @@ struct EngramHasher {
 
 
     // V15 Tree Leaf Engram fetch: slots 0..trunk_len-1 use seq_cache[start_pos+m],
-    // slots trunk_len..M-1 are leaves at pos=start_pos+1 with parent=seq_cache[start_pos]!
+    // leaves inherit all parent tokens through start_pos+leaf_depth-1.
     void fetch_engram_tree_bf16(uint32_t layer_slot, uint32_t start_pos, uint32_t trunk_len,
-                                const int32_t* leaf_toks, uint32_t n_alt, uint16_t* dst_bf16) const {
+                                const int32_t* leaf_toks, uint32_t n_alt, uint16_t* dst_bf16, uint32_t leaf_depth) const {
         uint32_t M = trunk_len + n_alt;
         dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
         size_t total = size_t(M) * n_hash_cols;
@@ -305,7 +305,7 @@ struct EngramHasher {
                 uint32_t ng = 1u + (c / n_heads);
                 int64_t rolling = int64_t(ct0) * mult[0];
                 for (uint32_t sh = 1u; sh <= ng; ++sh) {
-                    int64_t tk = (start_pos + 1u >= sh) ? int64_t(seq_cache[start_pos + 1u - sh]) : int64_t(pad_id);
+                    int64_t tk = (start_pos + leaf_depth >= sh) ? int64_t(seq_cache[start_pos + leaf_depth - sh]) : int64_t(pad_id);
                     rolling ^= (tk * mult[sh]);
                 }
                 int64_t p = prm[c];

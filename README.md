@@ -1,5 +1,10 @@
 # ds41-metal
 
+> **This is the `production` branch of a fork.** It carries every modification this
+> deployment made on top of upstream, including prefix KV disk tiers. See
+> [PROVENANCE.md](PROVENANCE.md) for what differs, the reproducible build hash and
+> the test evidence.
+
 Bare-metal **C / ARM64 ASM / Objective-C++ / Metal 4** inference server for **100% unquantized** `DeepSeek-V4.1-Flash` (`FP8 + MXFP4 + BF16`) on a single **Apple M3 Ultra (512 GB)** — **416 KB binary, zero quantization, zero Python at runtime**.
 
 ![BugBunny.ai V15 Benchmark Card](docs/benchmark_card.png)

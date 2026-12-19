@@ -178,15 +178,23 @@ struct SafetensorsRepo {
 
     bool parse_shard_header(const std::string& fn) {
         std::string path = model_dir + "/" + fn;
-        int fd = ::open(path.c_str(), O_RDONLY);
+        // A view sidecar contains the release names, layouts and absolute offsets
+        // for an existing, read-only oQ4e shard. Original HF files still work.
+        const auto view_path = path + ".view";
+        int fd = ::open(view_path.c_str(), O_RDONLY);
+        const bool view = fd >= 0;
+        if (!view) fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) return false;
+        struct stat data_stat{};
+        if (::stat(path.c_str(), &data_stat) != 0) {::close(fd); return false;}
         uint64_t hdr_len = 0;
         if (::pread(fd, &hdr_len, 8, 0) != 8) { ::close(fd); return false; }
+        if (hdr_len > 64 * 1024 * 1024) { ::close(fd); return false; }
         std::string hdr(hdr_len, '\0');
         if (::pread(fd, hdr.data(), hdr_len, 8) != (ssize_t)hdr_len) { ::close(fd); return false; }
         ::close(fd);
 
-        uint64_t base_off = 8 + hdr_len;
+        uint64_t base_off = view ? 0 : 8 + hdr_len;
         JsonScanner js(hdr.data(), hdr.size());
         if (!js.consume('{')) return false;
         while (!js.eof()) {
@@ -226,6 +234,8 @@ struct SafetensorsRepo {
                         js.consume(',');
                         js.parse_uint64(e);
                         js.consume(']');
+                        if (e < s || base_off > uint64_t(data_stat.st_size) ||
+                            e > uint64_t(data_stat.st_size) - base_off) return false;
                         ti.data_offset = base_off + s;
                         ti.nbytes = e - s;
                     } else {

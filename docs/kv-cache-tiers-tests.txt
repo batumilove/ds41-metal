@@ -1,34 +1,42 @@
-PASS T0 cold tier is a separate volume: st_dev 16777230 vs 16777240
+PASS T0 cold tier is a separate volume: st_dev 16777230 vs 16777250
 PASS S19 without the tier flags nothing is written, read or logged: kv-disk lines=0 files 0->0 answers='OK','DONE'
 PASS S0 tiers start with an empty warm directory: [kv-disk] scanned warm dir /tmp/kv-tier-test/warm: kept 0, ignored 0, 0.00 GiB
 PASS S1a first request of a session computes everything: cached=0 disk=0 prefill=5.64s
 PASS S1b follow-up turn is served by the hot tier only: cached=6881 disk=0 prefill=0.21s
+PASS S1c a session that starts with a system prompt is answered: answer='OK' prompt=404
 PASS S14a a request with an image is answered and nothing is written for it: answer='OK' stored lines=0 imgs=1
-PASS S16a cold long document is answered correctly: prompt=65757 cached=0 seconds=51.1 answer='ibex-1236, walrus-5386'
-PASS S2a graceful stop writes the hot pool to the warm tier: [kv-disk] stop flush: 6 snapshots handed to disk, 7 in memory | files=6 547.9 MiB | stop took 0.5s
+PASS S16a cold long document is answered correctly: prompt=65757 cached=0 seconds=51.0 answer='ibex-1236, walrus-5386'
+PASS S2a graceful stop writes the hot pool to the warm tier: [kv-disk] stop flush: 8 snapshots handed to disk, 9 in memory | files=8 571.8 MiB | stop took 0.5s
 PASS S14b no file on disk belongs to a snapshot that contained an image: files with images: []
-PASS S2b long document is among the stored entries: 547.9 MiB in 6 files, largest 211 MiB
-PASS S2c restart finds the warm entries: ] scanned warm dir /tmp/kv-tier-test/warm: kept 6, ignored 0, 0.54 GiB
-PASS S3a long document is restored from the warm tier: disk=65536 cached=65536 prefill=0.76ss | k] loaded 65536 tokens, 210.3 MiB from warm: 35f2086eb17f220c-65536.kv
+PASS S2b long document is among the stored entries: 571.8 MiB in 8 files, largest 211 MiB
+PASS S2c restart finds the warm entries: ] scanned warm dir /tmp/kv-tier-test/warm: kept 8, ignored 0, 0.56 GiB
+PASS S3a long document is restored from the warm tier: disk=65536 cached=65536 prefill=0.75ss | k] loaded 65536 tokens, 210.3 MiB from warm: 35f2086eb17f220c-65536.kv
 PASS S3b restored KV answers exactly like the cold run: answer='ibex-1236, walrus-5386'
-PASS S3c warm restore is far faster than recomputing: 1.4s against 51.1s cold
+PASS S3c warm restore is far faster than recomputing: 1.4s against 51.0s cold
 PASS S17 speculative decoding still runs after a disk restore: mtp=15 copy=0
 PASS S18 two interleaved sessions each keep their own context: A='marten-1558' B='marten-8317'
-PASS S4a a full hot pool spills evicted snapshots to the warm tier: stored lines=57 files 6->63 while the server kept running
+PASS S4a a full hot pool spills evicted snapshots to the warm tier: stored lines=57 files 8->65 while the server kept running
 PASS S4b an evicted snapshot is served back from disk: disk=2688 cached=2688 prefill=0.62ss answer='DONE'
 PASS S15 background writes do not stall requests: first ten requests 2.8s average, last ten 2.8s average
-PASS S6a idle warm entries move to the cold volume: moved lines=96 warm files=0 cold files=96 2548.1 MiB
-PASS S6b an entry is served from the cold volume:  65750 tokens, 211.7 MiB from cold: a50ed350a7159c1f-65750.kv (promoted to warm) | disk=65750 seconds=4.4
-PASS S6c a used cold entry is promoted back to the warm tier: promoted=['a50ed350a7159c1f-65750.kv'] long entries in warm=1 warm=211.7 MiB cold=2336.4 MiB
+PASS S6a idle warm entries move to the cold volume; only pinned ones stay: moved lines=97 warm files left=['bb13b215a3d1e933-394.kv'] (pinned before: 1) cold files=97 2560.0 MiB
+PASS S27 a multi-gigabyte migration at start completes and the server comes up: server ready 58.4s after launch with 2560.0 MiB moved
+PASS S6b an entry is served from the cold volume: [kv-disk] loaded 65750 tokens, 211.7 MiB from cold: a50ed350a7159c1f-65750.kv | disk=65750 seconds=3.9
+PASS S6c a used cold entry is promoted back to the warm tier: promoted=['a50ed350a7159c1f-65750.kv'] long entries in warm=1 warm=223.6 MiB cold=2348.4 MiB
 PASS S6d the promoted entry is served again, from memory or warm: disk=0 cached=65750 seconds=0.4
-PASS S6e after a restart the promoted entry is served from the warm tier: [kv-disk] loaded 65750 tokens, 211.7 MiB from warm: a50ed350a7159c1f-65750.kv | seconds=4.6
-PASS S5 each tier stays under its cap, least recently used first: deletions=83 warm=326.6 MiB of 330, cold=0.0 MiB of 60
+PASS S6e after a restart the promoted entry is served from the warm tier: [kv-disk] loaded 65750 tokens, 211.7 MiB from warm: a50ed350a7159c1f-65750.kv | seconds=4.2
+PASS S5 each tier stays under its cap, least recently used first: deletions=0 cooled=88 warm=264.2 MiB of 330, cold=2557.3 MiB of 3000
+PASS S22 when the warm cap is hit, entries move to the cold tier instead of being lost: cooled=88 deleted warm=0
+PASS S24 the pinned system-prompt checkpoint survives the warm cap: pinned before: ['bb13b215a3d1e933-394.kv'] | still in warm: ['bb13b215a3d1e933-394.kv']
 PASS S5b the most recently used entry survives the cap: 1ac02b9330734951-6881.kv kept
-PASS S7-S10 truncated, token-altered, foreign-fingerprint and oversized files are ignored: ignored=4 | arm dir /tmp/kv-tier-test/warm: kept 13, ignored 4, 0.25 GiB
-PASS S7b the damaged entry is never loaded and the answer is recomputed: disk=0 cached=0 seconds=51.1 answer ok=True
+PASS S7-S10 truncated, token-altered, foreign-fingerprint and oversized files are ignored and removed: ignored=4 of 4, removed=4 | arm dir /tmp/kv-tier-test/warm: kept 13, ignored 4, 0.24 GiB
+PASS S25 a temporary file left by a killed write is removed at start: v-disk] removed 1 leftover temporary file(s) in /tmp/kv-tier-test/warm | file gone: True
+PASS S26 a file written by the previous engine build is ignored and removed: no production file to test with
+PASS S7b the damaged entry is never loaded and the answer is recomputed: disk=0 cached=0 seconds=51.4 answer ok=True
 PASS S11 a prompt shorter than a stored entry gets no reuse: disk=0 cached=0
+PASS S23 a file damaged while running is dropped when its load fails, and the answer is recomputed: before damage: disk=2688 | [kv-disk] dropped unreadable entry: 1542dbee8e6db1d7-2688.kv | file removed: True
+PASS S23b the dropped entry costs nothing on the next request: drop lines=1 disk=0 cached=2688
 PASS S12a a hard kill writes no flush and no partial file: flush lines=0 tmp files=0
 PASS S12b after a hard kill the server starts and the lost entry is simply recomputed: disk=0 answer='DONE'
 PASS S13 an unusable warm directory turns the tiers off and serving continues: [kv-disk] warm dir unavailable, tiers off: /dev/null/nope
-PASS S21 the cold cap evicts least recently used cold entries: moved=19 warm deletions=0 cold deletions=19 warm=87.9 MiB of 100, cold=0.0 MiB of 20
-33 of 33 checks passed
+PASS S21 the caps hold at rest: a full cold tier evicts its least recently used entries and idle warm entries are not moved into it: moved=0 warm deletions=98 cold deletions=87 warm=0.0 MiB of 100, cold=18.2 MiB of 20
+41 of 41 checks passed

@@ -1,6 +1,6 @@
 # Provenance of the `production` branch
 
-This branch is the complete source tree of release `candidate373c`, the engine
+This branch is the complete source tree of release `candidate374c`, the engine
 deployed on the Mac Studio (mac-horse) on 2026-12-19. It contains every
 modification this project made on top of upstream `Sequester-AG/ds41-metal`
 commit `fd0fd9b8`, not only the KV disk tiers:
@@ -11,14 +11,20 @@ commit `fd0fd9b8`, not only the KV disk tiers:
 - the prefix KV snapshot pool with pinned system-prefix and turn-boundary
   checkpoints;
 - the warm and cold disk tiers for those snapshots (see the README section
-  "Prefix KV disk tiers").
+  "Prefix KV disk tiers"), second round: migrations, promotions and cap moves
+  run outside the lookup lock and promotions run on the writer thread; pinned
+  checkpoints are persisted; an entry whose load fails is dropped; files that
+  fail validation are removed at scan while unreadable ones are left alone;
+  leftover `.tmp` files are cleaned at start; the warm cap cools entries to cold
+  instead of deleting them when there is room; the caps hold at rest; the
+  fingerprint covers every weight shard's size and header.
 
 ## Reproducible build
 
 With Apple clang from the command line tools and the macOS SDK, `make` in this
 tree produces a binary with SHA-256
 
-    b922681ac30bdd92081e15c507dd4edc72bef49019cae8c619742145014fd325
+    bb93557af1bb0a2d042ca595c6ebd3a5000d45b98f8c944a50386ee3af743859
 
 which is byte-identical to `build/ds41-server` of the deployed release.
 
@@ -27,17 +33,21 @@ which is byte-identical to `build/ds41-server` of the deployed release.
     --max-seq-len 262144
     --kv-warm-dir <dir>      warm tier on the local SSD (cap with --kv-warm-mb)
     --kv-warm-mb 6144
+    --kv-cold-dir /Volumes/KVColdData/kv --kv-cold-after-s 900 --kv-cold-mb 1500000
 
-The cold tier (`--kv-cold-dir`, `--kv-cold-mb`, `--kv-cold-after-s`) is
-implemented and tested but off in production until a second volume exists.
+The cold tier lives in a single-file APFS image on an external USB SSD, mounted
+under /Volumes so that an absent drive leaves the engine without a cold tier
+rather than writing to the internal disk.
 
 ## Test evidence
 
 `docs/kv-cache-tiers-tests.txt` is the scenario suite run against this exact
-binary on 2026-12-19: 33 of 33 checks passed, covering hot, warm and cold hits,
+binary on 2026-12-19: 41 of 41 checks passed, covering hot, warm and cold hits,
 spill on eviction, restart, promotion, migration, both caps, damaged and foreign
 files, hard kill, images, interleaved sessions, background writes, tiers off by
-default, and an unusable warm directory.
+default, an unusable warm directory, caps that hold at rest, cooling instead of
+deletion, persisted pinning, removal of invalid files and temporary leftovers, a
+build-change fingerprint, and a file damaged while running.
 
 ## Branches
 

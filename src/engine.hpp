@@ -541,6 +541,8 @@ struct DS41Engine {
         std::string path;
         uint64_t bytes = 0;
         uint64_t used = 0;   // seconds since the epoch of the last store, load or lookup
+        uint8_t moving = 0;  // 0 idle, 1 to warm, 2 to cold, 3 being deleted (set while a plan is carried out)
+        bool pinned = false;
     };
     std::vector<KvDiskEntry> kv_disk_index;
     std::string kv_fingerprint;
@@ -551,6 +553,8 @@ struct DS41Engine {
     std::mutex kv_disk_write_mu;
     std::atomic<int> kv_disk_inflight{0};
     bool kv_disk_hit_cold = false;
+    std::string kv_disk_last_path;
+    bool kv_disk_load_bad = false;   // the last load failed because of the file, not for lack of memory
     void kv_disk_init();
     void kv_disk_scan_dir(const std::string& dir, bool cold);
     bool kv_disk_serialize(const KVSnapshot& snap, std::vector<uint8_t>& out) const;
@@ -562,6 +566,8 @@ struct DS41Engine {
     void kv_disk_flush_all(double budget_s);
     void kv_disk_wait_idle(double budget_s);
     void kv_disk_drain(double budget_s);
+    void kv_disk_promote_async(const std::string& path);
+    void kv_disk_drop(const std::string& path, const char* why);
 
     // Forward M tokens starting at start_pos.
     // If return_all_logits is true (M<=12), computes logits+argmax for all M tokens in b_logits/b_argmax.

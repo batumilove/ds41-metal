@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <numeric>
 #include <thread>
 #include <dirent.h>
@@ -168,7 +169,7 @@ bool kv_move_file(const std::string& from, const std::string& to) {
 bool kv_header_ok(const KvFileHeader& h, const std::string& fingerprint, int num_layers, uint32_t max_seq_len, uint32_t window_tokens) {
     static const int kv_src_layers[4] = {2, 8, 14, 20};
     if (std::memcmp(h.magic, "DSKV0001", 8) != 0) return false;
-    if (h.version != 1u || h.num_layers != (uint32_t)num_layers || h.n_imgs != 0u || h.flags != 0u || h.has_mtp_kv > 1u) return false;
+    if (h.version != 1u || h.num_layers != (uint32_t)num_layers || h.n_imgs != 0u || (h.flags & ~1u) != 0u || h.has_mtp_kv > 1u) return false;
     if (h.n_tokens == 0u || h.n_tokens >= max_seq_len || h.window_tokens == 0u || h.window_tokens != window_tokens) return false;
     for (int s = 0; s < 4; ++s) {
         if (h.kv_src[s] != (uint32_t)kv_src_layers[s] || h.compress[s] == 0u) return false;
@@ -185,58 +186,102 @@ uint64_t kv_file_bytes(const KvFileHeader& h, int num_layers) {
          + (h.has_mtp_kv ? 3u * uint64_t(h.window_tokens) * 512u * 2u : 0u) + 2u * 3u * 512u * 4u + payload;
 }
 
-// Caps and tier moves. The caller holds kv_disk_mu.
-// Move one cold entry back to the warm tier when it fits. The caller holds the lock.
-bool kv_promote_locked(std::vector<DS41Engine::KvDiskEntry>& index, const EngineConfig& cfg, size_t idx) {
-    auto& e = index[idx];
-    if (!e.cold || cfg.kv_cold_dir.empty()) return false;
-    uint64_t warm = 0;
-    for (const auto& o : index)
-        if (!o.cold) warm += o.bytes;
-    if (warm + e.bytes > cfg.kv_warm_bytes) return false;
-    const std::string dst = cfg.kv_warm_dir + "/" + kv_basename(e.path);
-    if (!kv_move_file(e.path, dst)) return false;
-    std::printf("[kv-disk] promoted to warm: %s\n", kv_basename(dst).c_str());
-    e.cold = false;
-    e.path = dst;
-    return true;
-}
-
-void kv_enforce_locked(std::vector<DS41Engine::KvDiskEntry>& index, const EngineConfig& cfg) {
-    const uint64_t now = kv_now_s();
-    uint64_t warm = 0, cold = 0;
-    for (const auto& e : index) (e.cold ? cold : warm) += e.bytes;
-    for (auto& e : index) {
-        if (e.cold || now - e.used < cfg.kv_cold_after_s) continue;
-        const std::string dst = cfg.kv_cold_dir + "/" + kv_basename(e.path);
-        if (!kv_move_file(e.path, dst)) continue;
-        std::printf("[kv-disk] moved to cold after %llu s idle: %s\n", (unsigned long long)(now - e.used), kv_basename(dst).c_str());
-        e.cold = true;
-        e.path = dst;
-        warm -= e.bytes;
-        cold += e.bytes;
-    }
-    for (size_t i = 0; i < index.size(); ++i) {
-        // Promote only what would not be moved to cold again right away.
-        if (!index[i].cold || now - index[i].used >= cfg.kv_cold_after_s) continue;
-        if (kv_promote_locked(index, cfg, i)) {
-            cold -= index[i].bytes;
-            warm += index[i].bytes;
+// Remove temporary files left by a killed write. Called at start, before any write runs.
+size_t kv_clean_tmp(const std::string& dir) {
+    DIR* d = ::opendir(dir.c_str());
+    if (!d) return 0;
+    size_t removed = 0;
+    while (struct dirent* ent = ::readdir(d)) {
+        const std::string name = ent->d_name;
+        if (name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0) {
+            if (::unlink((dir + "/" + name).c_str()) == 0) ++removed;
         }
     }
-    for (int pass = 0; pass < 2; ++pass) {
-        const bool is_cold = pass == 1;
-        uint64_t used = is_cold ? cold : warm;
-        const uint64_t cap = is_cold ? cfg.kv_cold_bytes : cfg.kv_warm_bytes;
-        while (cap && used > cap) {
+    ::closedir(d);
+    if (removed) std::printf("[kv-disk] removed %zu leftover temporary file(s) in %s\n", removed, dir.c_str());
+    return removed;
+}
+
+// Bytes of the entries of one tier. Entries in transit count for the tier they are moving to.
+uint64_t kv_tier_bytes(const std::vector<DS41Engine::KvDiskEntry>& index, bool cold) {
+    uint64_t sum = 0;
+    for (const auto& e : index) {
+        if (e.moving == 3u) continue;
+        const bool tier = e.moving ? e.moving == 2u : e.cold;
+        if (tier == cold) sum += e.bytes;
+    }
+    return sum;
+}
+
+struct KvMove {
+    size_t idx;
+    std::string from, to;
+    bool to_cold, cooled;
+    uint64_t idle;
+};
+struct KvErase {
+    size_t idx;
+};
+
+// Caps and tier moves. The caller holds kv_disk_mu. Nothing is copied here:
+// the plan lists the files to move or delete, and kv_disk_enforce() does that
+// work outside the lock, so a slow or absent cold volume cannot stall lookups.
+void kv_plan_locked(std::vector<DS41Engine::KvDiskEntry>& index, const EngineConfig& cfg, std::vector<KvMove>& moves, std::vector<KvErase>& erases) {
+    const uint64_t now = kv_now_s();
+    const auto room_for = [&](uint64_t bytes) {
+        return !cfg.kv_cold_dir.empty() && (!cfg.kv_cold_bytes || kv_tier_bytes(index, true) + bytes <= cfg.kv_cold_bytes);
+    };
+    // 1. Cold cap: the least recently used cold entry is deleted until the tier fits,
+    //    so that entries arriving below find room and the cap holds at rest.
+    if (cfg.kv_cold_bytes) {
+        while (kv_tier_bytes(index, true) > cfg.kv_cold_bytes) {
             int victim = -1;
             for (size_t i = 0; i < index.size(); ++i)
-                if (index[i].cold == is_cold && (victim < 0 || index[i].used < index[size_t(victim)].used)) victim = int(i);
+                if (index[i].cold && !index[i].moving && (victim < 0 || index[i].used < index[size_t(victim)].used)) victim = int(i);
             if (victim < 0) break;
-            std::printf("[kv-disk] cap reached, deleted %s entry: %s\n", is_cold ? "cold" : "warm", kv_basename(index[size_t(victim)].path).c_str());
-            ::unlink(index[size_t(victim)].path.c_str());
-            used -= index[size_t(victim)].bytes;
-            index.erase(index.begin() + victim);
+            erases.push_back(KvErase{size_t(victim)});
+            index[size_t(victim)].moving = 3u;
+        }
+    }
+    // 2. Idle warm entries move to the cold tier; pinned entries stay; an idle entry
+    //    that would not fit is deleted, because it can no longer be kept anywhere.
+    if (!cfg.kv_cold_dir.empty()) {
+        for (size_t i = 0; i < index.size(); ++i) {
+            auto& e = index[i];
+            if (e.cold || e.moving || e.pinned || now - e.used < cfg.kv_cold_after_s) continue;
+            if (room_for(e.bytes)) {
+                moves.push_back(KvMove{i, e.path, cfg.kv_cold_dir + "/" + kv_basename(e.path), true, false, now - e.used});
+                e.moving = 2u;
+            } else {
+                erases.push_back(KvErase{i});
+                e.moving = 3u;
+            }
+        }
+    }
+    // 3. Cold entries used lately go back to the warm tier when they fit.
+    for (size_t i = 0; i < index.size(); ++i) {
+        auto& e = index[i];
+        if (!e.cold || e.moving || now - e.used >= cfg.kv_cold_after_s) continue;
+        if (kv_tier_bytes(index, false) + e.bytes > cfg.kv_warm_bytes) continue;
+        moves.push_back(KvMove{i, e.path, cfg.kv_warm_dir + "/" + kv_basename(e.path), false, false, 0});
+        e.moving = 1u;
+    }
+    // 4. Warm cap: the least recently used entry that is not pinned goes to the cold
+    //    tier when that tier has room, otherwise it is deleted. Pinned entries stay.
+    if (cfg.kv_warm_bytes) {
+        while (kv_tier_bytes(index, false) > cfg.kv_warm_bytes) {
+            int victim = -1;
+            for (size_t i = 0; i < index.size(); ++i)
+                if (!index[i].cold && !index[i].pinned && !index[i].moving && (victim < 0 || index[i].used < index[size_t(victim)].used)) victim = int(i);
+            if (victim < 0) break;
+            auto& e = index[size_t(victim)];
+            if (room_for(e.bytes)) {
+                moves.push_back(KvMove{size_t(victim), e.path, cfg.kv_cold_dir + "/" + kv_basename(e.path), true, true, 0});
+                e.moving = 2u;
+            } else {
+                erases.push_back(KvErase{size_t(victim)});
+                e.moving = 3u;
+            }
         }
     }
 }
@@ -7416,11 +7461,19 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
         const int d = kv_disk_find(prompt_ids, min_len);
         if (d < 0) return false;
         KVSnapshot loaded;
-        if (!kv_disk_load(size_t(d), loaded)) return false;
+        if (!kv_disk_load(size_t(d), loaded)) {
+            kv_disk_last = 0;
+            // A file that cannot be read is removed from the index, so later requests
+            // recompute at once instead of paying for the same failed read again.
+            if (kv_disk_load_bad) kv_disk_drop(kv_disk_last_path, "unreadable");
+            return false;
+        }
         const uint32_t L = (uint32_t)loaded.tokens.size();
-        if (L >= prompt_ids.size()) return false;
-        if (has_mtp && !loaded.has_mtp_kv && prompt_ids.size() - L < 129u) return false;
-        if (!extract_img_prefix_sigs(img_sigs, L, prefix_imgs) || prefix_imgs != loaded.img_sigs) return false;
+        if (L >= prompt_ids.size() || (has_mtp && !loaded.has_mtp_kv && prompt_ids.size() - L < 129u) ||
+            !extract_img_prefix_sigs(img_sigs, L, prefix_imgs) || prefix_imgs != loaded.img_sigs) {
+            kv_disk_last = 0;
+            return false;
+        }
         kv_snapshots.push_back(std::move(loaded));
         kv_snapshots.back().used = kv_now_s();
         best_idx = (int)kv_snapshots.size() - 1;
@@ -7499,6 +7552,7 @@ void DS41Engine::kv_disk_scan_dir(const std::string& dir, bool cold) {
         struct stat st;
         KvFileHeader h;
         bool ok = fd >= 0 && ::fstat(fd, &st) == 0 && kv_read_full(fd, &h, sizeof(h));
+        bool readable = ok;
         if (ok) ok = kv_header_ok(h, kv_fingerprint, cfg.num_layers, cfg.max_seq_len, kv_window_tokens) && uint64_t(st.st_size) == kv_file_bytes(h, cfg.num_layers);
         if (ok) {
             std::vector<int32_t> tokens(h.n_tokens);
@@ -7511,6 +7565,7 @@ void DS41Engine::kv_disk_scan_dir(const std::string& dir, bool cold) {
                 e.path = path;
                 e.bytes = uint64_t(st.st_size);
                 e.used = uint64_t(st.st_mtime);
+                e.pinned = (h.flags & 1u) != 0u;
                 kv_disk_index.push_back(std::move(e));
                 ++kept;
                 bytes += e.bytes;
@@ -7518,7 +7573,12 @@ void DS41Engine::kv_disk_scan_dir(const std::string& dir, bool cold) {
         }
         if (!ok) {
             ++skipped;
-            std::printf("[kv-disk] ignored %s file: %s\n", cold ? "cold" : "warm", name.c_str());
+            // A file that was read but fails validation can never be used by this
+            // engine and is removed; one that could not be read is left alone.
+            if (readable && ::unlink(path.c_str()) == 0)
+                std::printf("[kv-disk] ignored and removed %s file: %s\n", cold ? "cold" : "warm", name.c_str());
+            else
+                std::printf("[kv-disk] ignored %s file: %s\n", cold ? "cold" : "warm", name.c_str());
         }
         if (fd >= 0) ::close(fd);
     }
@@ -7552,17 +7612,44 @@ void DS41Engine::kv_disk_init() {
         const std::string d = kv_digest_file(cfg.model_dir + kv_name);
         fp_in += std::string("|") + (d.empty() ? std::string("-") : d);
     }
+    // The weights: every shard's size and safetensors header (tensor names, shapes,
+    // dtypes). A content change that keeps size and shape is not detected.
+    {
+        std::vector<std::string> shards;
+        if (DIR* wd = ::opendir(cfg.model_dir.c_str())) {
+            while (struct dirent* ent = ::readdir(wd)) {
+                const std::string n = ent->d_name;
+                if (n.size() > 12 && n.compare(n.size() - 12, 12, ".safetensors") == 0) shards.push_back(n);
+            }
+            ::closedir(wd);
+        }
+        std::sort(shards.begin(), shards.end());
+        fp_in += "|" + std::to_string(shards.size());
+        for (const std::string& n : shards) {
+            struct stat st {};
+            uint64_t len = 0;
+            std::string header;
+            const int fd = ::open((cfg.model_dir + "/" + n).c_str(), O_RDONLY);
+            if (fd >= 0 && ::fstat(fd, &st) == 0 && kv_read_full(fd, &len, 8) && len > 0 && len < (64u << 20)) {
+                header.resize(size_t(len));
+                if (!kv_read_full(fd, header.data(), header.size())) header.clear();
+            }
+            if (fd >= 0) ::close(fd);
+            fp_in += "|" + n + ":" + std::to_string(st.st_size) + ":" +
+                     (header.empty() ? std::string("-") : kv_digest_bytes(header.data(), header.size()));
+        }
+    }
     kv_fingerprint = kv_digest_bytes(fp_in.data(), fp_in.size());
     kv_disk_on = true;
+    kv_clean_tmp(cfg.kv_warm_dir);
     kv_disk_scan_dir(cfg.kv_warm_dir, false);
     if (!cfg.kv_cold_dir.empty()) {
-        if (kv_make_dirs(cfg.kv_cold_dir)) kv_disk_scan_dir(cfg.kv_cold_dir, true);
-        else std::printf("[kv-disk] cold dir unavailable, cold tier off: %s\n", cfg.kv_cold_dir.c_str());
+        if (kv_make_dirs(cfg.kv_cold_dir)) {
+            kv_clean_tmp(cfg.kv_cold_dir);
+            kv_disk_scan_dir(cfg.kv_cold_dir, true);
+        } else std::printf("[kv-disk] cold dir unavailable, cold tier off: %s\n", cfg.kv_cold_dir.c_str());
     }
-    {
-        std::lock_guard<std::mutex> lk(kv_disk_mu);
-        kv_enforce_locked(kv_disk_index, cfg);
-    }
+    kv_disk_enforce();
     std::printf("[kv-disk] tiers on: warm %s (cap %.2f GiB), cold %s (cap %.2f GiB), cold after %u s\n", cfg.kv_warm_dir.c_str(),
                 double(cfg.kv_warm_bytes) / 1073741824.0, cfg.kv_cold_dir.empty() ? "off" : cfg.kv_cold_dir.c_str(),
                 double(cfg.kv_cold_bytes) / 1073741824.0, cfg.kv_cold_after_s);
@@ -7578,6 +7665,7 @@ bool DS41Engine::kv_disk_serialize(const KVSnapshot& snap, std::vector<uint8_t>&
     h.num_layers = (uint32_t)cfg.num_layers;
     h.n_tokens = n;
     h.has_mtp_kv = snap.has_mtp_kv ? 1u : 0u;
+    h.flags = snap.pinned ? 1u : 0u;
     size_t gpu = 0;
     for (int s = 0; s < 4; ++s) {
         h.kv_src[s] = (uint32_t)kv_src_layers[s];
@@ -7661,6 +7749,7 @@ bool DS41Engine::kv_disk_store(KVSnapshot& snap, bool wait) {
     const uint64_t bytes = payload.size(), now = kv_now_s();
     const uint64_t used = snap.used ? snap.used : now;
     const bool mtp = snap.has_mtp_kv;
+    const bool pinned = snap.pinned;
     auto body = [payload = std::move(payload), final_path, used]() -> bool {
         const std::string tmp = final_path + ".tmp";
         ::unlink(tmp.c_str());
@@ -7686,27 +7775,30 @@ bool DS41Engine::kv_disk_store(KVSnapshot& snap, bool wait) {
         ::utimensat(AT_FDCWD, final_path.c_str(), ts, 0);
         return true;
     };
-    auto finish = [this, tokens = snap.tokens, mtp, final_path, bytes, used](bool ok) {
+    auto finish = [this, tokens = snap.tokens, mtp, pinned, final_path, bytes, used](bool ok) {
         if (!ok) {
             std::printf("[kv-disk] write failed: %s\n", kv_basename(final_path).c_str());
             return;
         }
-        std::lock_guard<std::mutex> lk(kv_disk_mu);
-        bool known = false;
-        for (const auto& e : kv_disk_index)
-            if (e.path == final_path) known = true;
-        if (!known) {
-            KvDiskEntry e;
-            e.tokens = tokens;
-            e.has_mtp_kv = mtp;
-            e.cold = false;
-            e.path = final_path;
-            e.bytes = bytes;
-            e.used = used;
-            kv_disk_index.push_back(std::move(e));
+        {
+            std::lock_guard<std::mutex> lk(kv_disk_mu);
+            bool known = false;
+            for (const auto& e : kv_disk_index)
+                if (e.path == final_path) known = true;
+            if (!known) {
+                KvDiskEntry e;
+                e.tokens = tokens;
+                e.has_mtp_kv = mtp;
+                e.cold = false;
+                e.pinned = pinned;
+                e.path = final_path;
+                e.bytes = bytes;
+                e.used = used;
+                kv_disk_index.push_back(std::move(e));
+            }
+            std::printf("[kv-disk] stored %zu tokens, %.1f MiB: %s\n", tokens.size(), double(bytes) / 1048576.0, kv_basename(final_path).c_str());
         }
-        std::printf("[kv-disk] stored %zu tokens, %.1f MiB: %s\n", tokens.size(), double(bytes) / 1048576.0, kv_basename(final_path).c_str());
-        kv_enforce_locked(kv_disk_index, cfg);
+        kv_disk_enforce();
     };
     snap.disk_path = final_path;
     if (wait) {
@@ -7730,10 +7822,12 @@ bool DS41Engine::kv_disk_load(size_t idx, KVSnapshot& snap) {
         if (idx >= kv_disk_index.size()) return false;
         e = kv_disk_index[idx];
     }
+    kv_disk_load_bad = false;
     const int fd = ::open(e.path.c_str(), O_RDONLY);
     struct stat st;
     if (fd < 0 || ::fstat(fd, &st) != 0 || uint64_t(st.st_size) != e.bytes || e.bytes < sizeof(KvFileHeader)) {
         if (fd >= 0) ::close(fd);
+        kv_disk_load_bad = true;
         return false;
     }
     std::vector<uint8_t> data(e.bytes);
@@ -7741,11 +7835,17 @@ bool DS41Engine::kv_disk_load(size_t idx, KVSnapshot& snap) {
     ::close(fd);
     KvFileHeader h;
     std::memcpy(&h, data.data(), sizeof(h));
-    if (!got || !kv_header_ok(h, kv_fingerprint, cfg.num_layers, cfg.max_seq_len, kv_window_tokens) || kv_file_bytes(h, cfg.num_layers) != e.bytes) return false;
+    if (!got || !kv_header_ok(h, kv_fingerprint, cfg.num_layers, cfg.max_seq_len, kv_window_tokens) || kv_file_bytes(h, cfg.num_layers) != e.bytes) {
+        kv_disk_load_bad = true;
+        return false;
+    }
     size_t o = sizeof(h);
     snap.tokens.assign(reinterpret_cast<const int32_t*>(data.data() + o), reinterpret_cast<const int32_t*>(data.data() + o) + h.n_tokens);
     o += size_t(h.n_tokens) * 4u;
-    if (kv_tokens_hash(snap.tokens) != h.tokens_hash || snap.tokens != e.tokens) return false;
+    if (kv_tokens_hash(snap.tokens) != h.tokens_hash || snap.tokens != e.tokens) {
+        kv_disk_load_bad = true;
+        return false;
+    }
     snap.win_kv.assign(size_t(cfg.num_layers) * size_t(h.window_tokens) * 512u, 0);
     std::memcpy(snap.win_kv.data(), data.data() + o, snap.win_kv.size() * 2u);
     o += snap.win_kv.size() * 2u;
@@ -7778,18 +7878,19 @@ bool DS41Engine::kv_disk_load(size_t idx, KVSnapshot& snap) {
         }
     }
     if (o != data.size()) return false;
-    snap.pinned = false;
+    snap.pinned = e.pinned;
     snap.disk_path = e.path;
     snap.used = kv_now_s();
     kv_disk_last = h.n_tokens;
     ::utimensat(AT_FDCWD, e.path.c_str(), nullptr, 0);
     {
         std::lock_guard<std::mutex> lk(kv_disk_mu);
-        kv_disk_index[idx].used = kv_now_s();
+        if (idx < kv_disk_index.size() && kv_disk_index[idx].path == e.path) kv_disk_index[idx].used = kv_now_s();
     }
-    std::printf("[kv-disk] loaded %u tokens, %.1f MiB from %s: %s%s\n", h.n_tokens, double(e.bytes) / 1048576.0,
-                kv_disk_hit_cold ? "cold" : "warm", kv_basename(e.path).c_str(),
-                kv_disk_hit_cold && !e.cold ? " (promoted to warm)" : "");
+    std::printf("[kv-disk] loaded %u tokens, %.1f MiB from %s: %s\n", h.n_tokens, double(e.bytes) / 1048576.0,
+                e.cold ? "cold" : "warm", kv_basename(e.path).c_str());
+    // A used cold entry goes back to the warm tier on the writer thread, not on the request path.
+    if (e.cold) kv_disk_promote_async(e.path);
     return true;
 }
 
@@ -7800,7 +7901,7 @@ int DS41Engine::kv_disk_find(const std::vector<int32_t>& prompt_ids, uint32_t mi
     size_t best_len = min_len - 1u;
     for (size_t i = 0; i < kv_disk_index.size(); ++i) {
         const auto& e = kv_disk_index[i];
-        if (e.tokens.size() <= best_len || e.tokens.size() >= prompt_ids.size()) continue;
+        if (e.tokens.size() <= best_len || e.tokens.size() >= prompt_ids.size() || e.moving) continue;
         if (std::memcmp(e.tokens.data(), prompt_ids.data(), e.tokens.size() * sizeof(int32_t)) != 0) continue;
         best = int(i);
         best_len = e.tokens.size();
@@ -7808,16 +7909,95 @@ int DS41Engine::kv_disk_find(const std::vector<int32_t>& prompt_ids, uint32_t mi
     if (best >= 0) {
         kv_disk_hit_cold = kv_disk_index[size_t(best)].cold;
         kv_disk_index[size_t(best)].used = kv_now_s();
-        // A cold entry that was just used goes back to the warm tier at once, when it fits.
-        kv_promote_locked(kv_disk_index, cfg, size_t(best));
+        kv_disk_last_path = kv_disk_index[size_t(best)].path;
     }
     return best;
 }
 
 void DS41Engine::kv_disk_enforce() {
     if (!kv_disk_on) return;
+    std::vector<KvMove> moves;
+    std::vector<KvErase> erases;
+    {
+        std::lock_guard<std::mutex> lk(kv_disk_mu);
+        kv_plan_locked(kv_disk_index, cfg, moves, erases);
+    }
+    // The copies run here without kv_disk_mu: a slow or absent cold volume delays
+    // this thread only, never a lookup.
+    for (const auto& m : moves) {
+        const std::string name = kv_basename(m.from);
+        if (!kv_move_file(m.from, m.to)) {
+            std::printf("[kv-disk] could not move to %s: %s\n", m.to_cold ? "cold" : "warm", name.c_str());
+            continue;
+        }
+        std::lock_guard<std::mutex> lk(kv_disk_mu);
+        if (m.idx < kv_disk_index.size() && kv_disk_index[m.idx].path == m.from) {
+            auto& e = kv_disk_index[m.idx];
+            e.moving = 0u;
+            e.cold = m.to_cold;
+            e.path = m.to;
+            if (m.cooled) std::printf("[kv-disk] warm cap reached, moved to cold: %s\n", name.c_str());
+            else if (m.to_cold) std::printf("[kv-disk] moved to cold after %llu s idle: %s\n", (unsigned long long)m.idle, name.c_str());
+            else std::printf("[kv-disk] promoted to warm: %s\n", name.c_str());
+        }
+    }
+    {
+        // A move that failed leaves its entry where it was, usable again.
+        std::lock_guard<std::mutex> lk(kv_disk_mu);
+        for (auto& e : kv_disk_index)
+            if (e.moving == 1u || e.moving == 2u) e.moving = 0u;
+        std::sort(erases.begin(), erases.end(), [](const KvErase& a, const KvErase& b) { return a.idx > b.idx; });
+        for (const auto& d : erases) {
+            if (d.idx >= kv_disk_index.size() || kv_disk_index[d.idx].moving != 3u) continue;
+            auto& e = kv_disk_index[d.idx];
+            std::printf("[kv-disk] cap reached, deleted %s entry: %s\n", e.cold ? "cold" : "warm", kv_basename(e.path).c_str());
+            ::unlink(e.path.c_str());
+            kv_disk_index.erase(kv_disk_index.begin() + d.idx);
+        }
+    }
+}
+
+void DS41Engine::kv_disk_promote_async(const std::string& path) {
+    ++kv_disk_inflight;
+    std::thread([this, path]() mutable {
+        std::lock_guard<std::mutex> w(this->kv_disk_write_mu);
+        std::string to;
+        {
+            std::lock_guard<std::mutex> lk(this->kv_disk_mu);
+            for (auto& e : this->kv_disk_index) {
+                if (e.path != path || !e.cold || e.moving) continue;
+                if (kv_tier_bytes(this->kv_disk_index, false) + e.bytes > this->cfg.kv_warm_bytes) break;
+                to = this->cfg.kv_warm_dir + "/" + kv_basename(path);
+                e.moving = 1u;
+                break;
+            }
+        }
+        if (!to.empty()) {
+            const bool ok = kv_move_file(path, to);
+            std::lock_guard<std::mutex> lk(this->kv_disk_mu);
+            for (auto& e : this->kv_disk_index) {
+                if (e.path != path || e.moving != 1u) continue;
+                e.moving = 0u;
+                if (ok) {
+                    e.cold = false;
+                    e.path = to;
+                    std::printf("[kv-disk] promoted to warm: %s\n", kv_basename(to).c_str());
+                }
+            }
+        }
+        --this->kv_disk_inflight;
+    }).detach();
+}
+
+void DS41Engine::kv_disk_drop(const std::string& path, const char* why) {
     std::lock_guard<std::mutex> lk(kv_disk_mu);
-    kv_enforce_locked(kv_disk_index, cfg);
+    for (size_t i = 0; i < kv_disk_index.size(); ++i) {
+        if (kv_disk_index[i].path != path || kv_disk_index[i].moving) continue;
+        std::printf("[kv-disk] dropped %s entry: %s\n", why, kv_basename(path).c_str());
+        ::unlink(path.c_str());
+        kv_disk_index.erase(kv_disk_index.begin() + i);
+        return;
+    }
 }
 
 void DS41Engine::kv_disk_wait_idle(double budget_s) {

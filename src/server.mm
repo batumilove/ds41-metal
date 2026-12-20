@@ -1397,9 +1397,11 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     }
     // Preserve the original chunk and verification plans. Inside large
     // text prefills there is one extra safe turn before the next KV source.
-    // Never interrupt a verification tree, rollback, sampler or snapshot.
+    // Image spans own their completed embeddings for the request lifetime.
+    // The shared image mask is regenerated on each chunk. Never interrupt
+    // the vision encoder, a verification tree, rollback, sampler or snapshot.
     auto offer_turn = [&]() {
-        if (owner && !has_images && eng.cfg.yield_prefill &&
+        if (owner && eng.cfg.yield_prefill &&
             owner->gate.yield_if_due(owner->ticket, [&]{ return eng.exchange_prefill_sequence(); })) {
             configure();
             st.pause_s = owner->ticket.paused_s;
@@ -3355,7 +3357,8 @@ int main(int argc, char** argv) {
                     auto cancelled = [&]() { return client.cancelled(); };
                     // A small delta can extend a long cached conversation.
                     // Bound engine use by time slices, not serialized body size.
-                    ds41::GateGuard lk(infer_gate, creq.stream || creq.max_tokens <= 4, creq.image_urls.empty(),
+                    ds41::GateGuard lk(infer_gate, creq.stream || creq.max_tokens <= 4,
+                                       ds41::local_chat_inputs(creq.image_urls),
                                        ds41::fleet_admission(hdr_block), cancelled);
                     if (!acquired(lk)) { ::close(cfd); return; }
                     const double wait_s = lk.ticket.wait_s;

@@ -35,6 +35,7 @@ int main(int argc, char** argv) {
         if (!inputs_only && (!eng.init(cfg) || !eng.has_mtp || eng.kv_disk_on)) return 4;
         std::mt19937 rng(seed);
         std::array<std::vector<int32_t>,2> prompts;
+        std::array<std::vector<ds41::EncodedImageSpan>,2> spans;
         auto sample = [&](int lane, int mode, Gate& gate, bool first, bool cancel) -> Result {
             @autoreleasepool {
                 ds41::GateGuard guard(gate,true,true,true,{});
@@ -54,7 +55,7 @@ int main(int argc, char** argv) {
                 req.thinking=false;
                 float temperature = mode==0 ? 0.f : .2f;
                 auto r=run_generate(eng,tok,prompts[lane],lane?29:46,temperature,.95f,
-                    true,true,false,{},nullptr,nullptr,[&]{return cancel && observed.size()>=8;},&req,&guard);
+                    true,true,false,{},nullptr,&spans[lane],[&]{return cancel && observed.size()>=8;},&req,&guard);
                 guard.result=r.cancelled ? Gate::Result::Cancelled :
                     (r.error_code.empty()?Gate::Result::Done:Gate::Result::Error);
                 return Result{observed,r.finish_reason,r.error_code,guard.ticket.pauses,r.encoder_yields,
@@ -63,7 +64,7 @@ int main(int argc, char** argv) {
         };
         int tokens=0, drafts=0;
         unsigned switches=0, encoder_yields=0;
-        for (int mode=0;mode<5;++mode) {
+        for (int mode=0;mode<(count==4 ? 6 : 5);++mode) {
             for (int j=0;j<2;++j) {
                 auto& p=prompts[j];
                 if (count==40) {
@@ -89,6 +90,23 @@ int main(int argc, char** argv) {
                 p[0]=tok.bos_id;
                 p[1]=tok.user_id;
                 p.back()=tok.assistant_id;
+                if (mode==5) {
+                    // Two distinct image inputs. The first crosses a chunk
+                    // boundary, so another request overwrites the image mask
+                    // before the remainder of its image can be processed.
+                    auto& span=spans[j].emplace_back();
+                    span.start_pos=j ? 9 : 241;
+                    span.n_llm_h=4;
+                    span.n_llm_w=7;
+                    span.n_tokens=ds41::VisionEncoder::num_image_tokens(span.n_llm_h,span.n_llm_w);
+                    span.content_hash=seed+j+1;
+                    span.embeds=eng.mtl.alloc_shared(size_t(span.n_tokens)*5120*2);
+                    auto values=static_cast<uint16_t*>(span.embeds.contents);
+                    assert(values && span.start_pos+span.n_tokens<p.size());
+                    for(unsigned k=0;k<span.n_tokens*5120u;++k)
+                        values[k]=ds41::float_to_bf16_rne(float(int(rng()%201u)-100)/8192.f);
+                    std::fill_n(p.begin()+span.start_pos,span.n_tokens,129264);
+                }
             }
             if (inputs_only) {
                 std::printf("PROMPTS mode=%d rows=%zu,%zu\n",mode,prompts[0].size(),prompts[1].size());
@@ -131,7 +149,7 @@ int main(int argc, char** argv) {
                 tokens+=b.ids.size();
                 drafts+=b.mtp;
             }
-            if (count==4 || mode==0) assert(trial[0].encoder_yields && trial[1].encoder_yields);
+            if ((count==4 && mode!=5) || mode==0) assert(trial[0].encoder_yields && trial[1].encoder_yields);
             else assert(!trial[0].encoder_yields && !trial[1].encoder_yields);
             auto status=gate.status();
             assert(!status.active && !status.queued && !status.paused && status.handoffs>=4);

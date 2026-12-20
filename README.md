@@ -21,9 +21,11 @@ roughly four seconds. Handoffs occur only at a safe boundary, so a turn
 can run longer. Text prompt chunks with at least 4,096 rows have an
 extra boundary before layer 8. The request log records these switches in
 `encoder_yields`, a subset of `yields`.
-The first request keeps its state during the pause. A text Chat Completions
-request can join an ongoing text request. A Responses request may yield to
-such a chat but cannot join as the second request. Images run alone.
+The first request keeps its state during the pause. Chat Completions
+requests with text or inline images can join another request. A Responses
+request or chat that must retrieve a remote image can yield to such a
+chat but cannot join as the second request. Image requests can switch
+only after image encoding, between prompt chunks or generation steps.
 `--no-prefill-yield` turns off both prefill and decode switching.
 
 Streaming requests and chats with at most four output tokens have priority

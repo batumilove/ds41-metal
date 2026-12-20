@@ -87,7 +87,10 @@ using only the tokenizer. The first full-model pair contains 8,449 and
 before layer 8. Short pairs stay below the threshold. Every comparison
 starts with an empty prefix cache and uses a serial reference with
 switching disabled. A second pass checks warm continuations. The
-four-layer test moves the checkpoint to layer 2 and 128 rows.
+four-layer test moves the checkpoint to layer 2 and 128 rows. Its extra
+pair inserts synthetic image embeddings and checks that one image split
+across two chunks survives a switch to a different image. It does not run
+the vision encoder. The private API test uses actual PNGs.
 
 The four-layer draft tests relocate inputs to the available residuals.
 Only the 40-layer runs use the production layer positions. The dual and

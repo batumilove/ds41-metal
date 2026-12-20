@@ -141,6 +141,10 @@ int main() {
         assert(normal.budget(t)==4s && fast.budget(t)==1500ms);
     }
     using ds41::fleet_admission;
+    assert(ds41::local_chat_inputs({}));
+    assert(ds41::local_chat_inputs({"data:image/png;base64,AA==","Aw=="}));
+    assert(!ds41::local_chat_inputs({"data:image/png;base64,AA==","https://example.invalid/photo"}));
+    assert(!ds41::local_chat_inputs({"http://example.invalid/photo"}));
     assert(fleet_admission("POST /v1/responses HTTP/1.1\r\nX-DS41-Admission:  FLEET\t\r\nOther: text"));
     assert(!fleet_admission("POST / HTTP/1.1\r\nOther: X-DS41-Admission: fleet"));
     assert(!fleet_admission("POST / HTTP/1.1\r\nx-ds41-admission: fleetish"));

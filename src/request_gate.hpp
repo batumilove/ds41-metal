@@ -276,6 +276,14 @@ struct GateGuard {
     ~GateGuard() { if (acquired) gate.release(ticket, result); }
 };
 
+// Only local payloads can join a running request. Do not block a suspended
+// client on a network fetch. Raw base64 also uses the local decoder.
+inline bool local_chat_inputs(const std::vector<std::string>& urls) {
+    return std::none_of(urls.begin(),urls.end(),[](const std::string& url) {
+        return url.starts_with("http://") || url.starts_with("https://");
+    });
+}
+
 // Only a complete header field opts a caller into retryable admission.
 inline bool fleet_admission(const std::string& header) {
     size_t begin = header.find("\r\n");

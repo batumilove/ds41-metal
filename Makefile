@@ -44,6 +44,16 @@ slice-verifier:
 	python3 -B tests/generate_slice.py
 	$(CXX) $(CXXFLAGS) -Wno-unused-function $(OBJCXX) -Isrc build/slice/engine.mm src/tokenizer_split.mm build/slice/driver.mm $(LDFLAGS) -o build/slice/verify
 
+.PHONY: partition-verifier test-partition-frame
+test-partition-frame:
+	mkdir -p build/partition
+	$(CXX) -isysroot "$(DS41_SDK_PATH)" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tests/partition/frame_test.cpp -o build/partition/frame-test
+	UBSAN_OPTIONS=halt_on_error=1 ./build/partition/frame-test
+
+partition-verifier:
+	python3 -B tests/partition/generate.py
+	$(CXX) $(CXXFLAGS) $(OBJCXX) -Ibuild/partition -Itests/partition -Isrc build/partition/engine.mm src/tokenizer_split.mm tests/partition/verify.mm $(LDFLAGS) -o build/partition/verify
+
 .PHONY: prefill-verifier
 prefill-verifier:
 	python3 -B tests/prefill/generate.py

@@ -7,14 +7,6 @@ vision images (chat image_url + responses input_image), and Responses API
 """
 import base64, json, os, sys, time, urllib.error, urllib.request
 
-BASE = os.environ.get("DS41_URL", "http://127.0.0.1:18088")
-KEY = os.environ.get("DS41_API_KEY", "").strip()
-if not KEY and os.environ.get("DS41_KEY_FILE"):
-    KEY = open(os.environ["DS41_KEY_FILE"]).read().strip()
-HDRS = {"Content-Type": "application/json"}
-if KEY:
-    HDRS["Authorization"] = f"Bearer {KEY}"
-
 def req_json(method, path, payload=None, headers=None, timeout=180):
     data = json.dumps(payload).encode() if payload is not None else None
     use_hdrs = HDRS if headers is None else headers
@@ -56,7 +48,6 @@ def check(name, fn):
         print(f"[FAIL] {name:42s} ({dt:5.2f}s) | {e}", flush=True)
         return False
 
-ok_all = True
 
 # 1. Health, Auth, Models
 def t_health_auth_models():
@@ -70,7 +61,6 @@ def t_health_auth_models():
     st, m = req_json("GET", "/v1/models")
     assert st == 200 and m["data"][0]["id"] == "deepseek-v4.1-flash", m
     return f"health=ok, auth=401/200, model={m['data'][0]['id']}"
-ok_all &= check("1. Health / Auth / Models", t_health_auth_models)
 
 # 2. Chat Completions (non-stream, no-think, stop, temp>0)
 def t_chat_basic():
@@ -89,7 +79,6 @@ def t_chat_basic():
     txt2 = r2["choices"][0]["message"]["content"]
     assert "5" not in txt2 and "4" in txt2, f"stop failed: {txt2!r}"
     return f"17*23={txt!r}, stop@5={txt2.strip()!r}"
-ok_all &= check("2. Chat Completions (no-think/t>0/stop)", t_chat_basic)
 
 # 3. Chat Completions SSE Streaming (thinking + content)
 def t_chat_stream():
@@ -103,7 +92,6 @@ def t_chat_stream():
     reasoning = "".join(e[1]["choices"][0]["delta"].get("reasoning_content", "") for e in evs if isinstance(e[1], dict))
     assert "Bern" in content, f"content={content!r}"
     return f"chunks={len(evs)}, reasoning={len(reasoning)}ch, content={content.strip()!r}"
-ok_all &= check("3. Chat Completions SSE Stream (think)", t_chat_stream)
 
 # 4. DSML Tool Calling (non-stream + stream + Turn-2 Prefix KV Cache)
 TOOLS_CHAT = [{
@@ -146,7 +134,6 @@ def t_chat_tools():
             if delta_tc: stream_tcs.extend(delta_tc)
     assert len(stream_tcs) >= 1 and stream_tcs[0]["function"]["name"] == "get_weather", stream_tcs
     return f"tool={tcs[0]['function']['name']}({args}), turn2_cached={cached}, stream_tcs={len(stream_tcs)}"
-ok_all &= check("4. Chat Tools (DSML + Stream + KV Hit)", t_chat_tools)
 
 # 5. Vision in /v1/chat/completions (read real numbers off our benchmark card PNG!)
 CARD_PNG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "benchmark_card.png")
@@ -166,7 +153,6 @@ def t_chat_vision():
     txt = r["choices"][0]["message"]["content"]
     assert "107.1" in txt and ("1,314" in txt or "1237" in txt), f"vision output: {txt!r}"
     return f"prompt_tok={r['usage']['prompt_tokens']} | read: {txt.strip()[:90]!r}"
-ok_all &= check("5. Vision via Chat Completions (PNG OCR)", t_chat_vision)
 
 # 6. Responses API: non-stream + previous_response_id chaining
 def t_responses_chain():
@@ -187,7 +173,6 @@ def t_responses_chain():
     })
     assert "ALPINE-4291" in r2["output_text"], f"chain failed: {r2['output_text']!r}"
     return f"id={r1['id']}, turn2={r2['output_text'].strip()!r}"
-ok_all &= check("6. Responses API + previous_response_id", t_responses_chain)
 
 # 7. Responses API: SSE Streaming
 def t_responses_stream():
@@ -202,7 +187,6 @@ def t_responses_stream():
     comp = [e[1]["response"] for e in evs if e[0] == "response.completed"][-1]
     assert comp["status"] == "completed" and len(deltas) > 0, comp
     return f"events={len(evs)}, text={deltas.strip()!r}"
-ok_all &= check("7. Responses API SSE Stream", t_responses_stream)
 
 # 8. Responses API: Flat Tools (function_call) + function_call_output
 TOOLS_RESP = [{
@@ -232,7 +216,6 @@ def t_responses_tools():
     })
     assert "242.5" in r2["output_text"], f"turn2: {r2['output_text']!r}"
     return f"fc={fcs[0]['name']}({args}), turn2={r2['output_text'].strip()[:60]!r}"
-ok_all &= check("8. Responses API Flat Tools + Output", t_responses_tools)
 
 # 9. Responses API: Multimodal input_image
 def t_responses_vision():
@@ -251,7 +234,28 @@ def t_responses_vision():
     txt = r["output_text"]
     assert "M3 Ultra" in txt and "512" in txt, f"responses vision: {txt!r}"
     return f"in_tok={r['usage']['input_tokens']} | read: {txt.strip()[:80]!r}"
-ok_all &= check("9. Responses API Vision (input_image)", t_responses_vision)
 
-print("\n" + ("ALL 9 END-TO-END SUITES PASSED!" if ok_all else "SOME TESTS FAILED!"))
-sys.exit(0 if ok_all else 1)
+
+# Importing tests during offline discovery must never issue API requests.
+if __name__ == "__main__":
+    BASE = os.environ.get("DS41_URL", "http://127.0.0.1:18088")
+    KEY = os.environ.get("DS41_API_KEY", "").strip()
+    if not KEY and os.environ.get("DS41_KEY_FILE"):
+        KEY = open(os.environ["DS41_KEY_FILE"]).read().strip()
+    HDRS = {"Content-Type": "application/json"}
+    if KEY:
+        HDRS["Authorization"] = f"Bearer {KEY}"
+
+    ok_all = True
+    ok_all &= check("1. Health / Auth / Models", t_health_auth_models)
+    ok_all &= check("2. Chat Completions (no-think/t>0/stop)", t_chat_basic)
+    ok_all &= check("3. Chat Completions SSE Stream (think)", t_chat_stream)
+    ok_all &= check("4. Chat Tools (DSML + Stream + KV Hit)", t_chat_tools)
+    ok_all &= check("5. Vision via Chat Completions (PNG OCR)", t_chat_vision)
+    ok_all &= check("6. Responses API + previous_response_id", t_responses_chain)
+    ok_all &= check("7. Responses API SSE Stream", t_responses_stream)
+    ok_all &= check("8. Responses API Flat Tools + Output", t_responses_tools)
+    ok_all &= check("9. Responses API Vision (input_image)", t_responses_vision)
+
+    print("\n" + ("ALL 9 END-TO-END SUITES PASSED!" if ok_all else "SOME TESTS FAILED!"))
+    sys.exit(0 if ok_all else 1)

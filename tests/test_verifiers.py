@@ -16,6 +16,7 @@ def load(name):
 paired = load('two_stream/summarize.py')
 duplex = load('two_stream/duplex_summary.py')
 prefill = load('prefill/summarize.py')
+partition = load('partition/summarize.py')
 
 
 class Diagnostics(unittest.TestCase):
@@ -63,6 +64,26 @@ class Diagnostics(unittest.TestCase):
             ('odd=3','odd=0'), ('emitted=74','emitted=75'), ('25 12 50','26 12 50'),
             ('39.998','nan'), ('29.998','31'), ('BF16=409600','BF16=404480')])
         self.assertEqual((r['generated'],r['throughput_ratio']), (74,1.25))
+
+    def test_partition(self):
+        lines=['TEST partition layers=40 seed=60231 cut=14',
+               'CUT prompt=127 plain_s=1.9 framed_s=2.3',
+               'CUT prompt=258 plain_s=2.7 framed_s=3.2',
+               'CUT prompt=1027 plain_s=4.7 framed_s=5.1',
+               'PREFIX rows=511 bytes=6890572 tail=257 BF16=701440 logits=1292800',
+               'PREFIX rows=1024 bytes=8536144 tail=257 BF16=701440 logits=1292800',
+               'VERIFIED partition layers=40 seed=60231 frames=33 bytes=63644580 '
+               'BF16=7951360 logits=18616320 leaves=4,5 rollback=3,3']
+        result=self.validate(partition.read,lines,[
+            ('prompt=258','prompt=127'),('cut=14','cut=15'),('frames=33','frames=34'),
+            ('leaves=4,5','leaves=5,4'),('63644580','63644581'),('3.2','0.0'),
+            ('seed=60231 cut','seed=60232 cut'),('18616320','1861632'),
+            ('rows=511','rows=512'),('8536144','8536143'),('701440','701441'),
+            ('tail=257','tail=128'),('1292800','12928'),('layers=40','layers=4')])
+        self.assertEqual((result['cut'],result['frames']),(14,33))
+        self.assertEqual([s['rows'] for s in result['prefix_trials']],[511,1024])
+        reduced=[s.replace('layers=40','layers=4') for s in lines if not s.startswith('PREFIX ')]
+        self.assertEqual(self.validate(partition.read,reduced,[('layers=4','layers=40')])['prefix_trials'],[])
 
     def test_prefill(self):
         lines = ['TEST layers=40 seed=259763 repeats=4']

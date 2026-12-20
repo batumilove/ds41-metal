@@ -15,11 +15,16 @@ its own subdirectory and rejects a mount on the same device as the warm
 directory. Never point tests at serving directories or the live cold volume.
 
 ```sh
-make prefill-verifier slice-verifier dual-verifier duplex-verifier
+make prefill-verifier slice-verifier dual-verifier duplex-verifier partition-verifier
+make test-partition-frame
 make test-queue
 make test-metal
 python3 -B tests/test_verifiers.py
 ```
+
+Python unit-test discovery stays offline. Run `tests/test_api.py` as a
+script only against a dedicated server configured for those end-to-end
+tests. That script expects authentication and vision support.
 
 Use a fresh private directory to capture each trial. The following examples
 assume `WEIGHTS` points to the prepared model directory including
@@ -37,6 +42,8 @@ build/dual/verify "$WEIGHTS" 4 1 968215 0 >"$trial/dual.log" 2>&1
 python3 -B tests/two_stream/summarize.py "$trial/dual.log"
 build/duplex/verify "$WEIGHTS" 4 12 981147 >"$trial/duplex.log" 2>&1
 python3 -B tests/two_stream/duplex_summary.py "$trial/duplex.log"
+build/partition/verify "$WEIGHTS" 4 60231 >"$trial/partition.log" 2>&1
+python3 -B tests/partition/summarize.py "$trial/partition.log"
 ```
 
 `make test-metal` compiles the library and the pipeline table through
@@ -54,6 +61,24 @@ incomplete log or successful build as a passing comparison.
 | slice | Isolated and interleaved generations, including cancellation | Real request gate and generation loop, forced frequent switches, independent RNG and sequence state |
 | dual | Serial and packed target forwards with both orders | Four pairs of context lengths, 15 width pairs each, then independent one-row continuations. Full logits and BF16 hidden values. |
 | duplex | Two independent five-slot drafts with serial or paired target verification | Two synthetic workloads, greedy and sampled, rejections and odd-tail rollbacks. Compare proposals, full logits, hidden values, RNG state, emitted IDs and commit lengths. Timing replays omit the full-array copies. |
+| partition | Uninterrupted target versus a local round trip before layer 14 | Carry the four residual streams and four mixing values per row. Compare hidden values, full logits, rejected trunks, tree leaves and follow-ups after overwriting the original scratch buffers. |
+
+The partition trial runs entirely in one process. At four layers it loads
+physical layers 0, 1, 14 and 15. At forty layers the cut follows layer 13.
+Both sides have the same token history and their local KV state. Each
+frame includes row IDs, tree shape, sequence, epoch, step, position and a
+SHA-256 integrity check. This trial does not implement a network transport,
+peer authentication, two-device rollback or a partial checkpoint loader.
+Local timings include synchronization and copies. They cannot predict
+throughput between two Macs.
+
+The 40-layer partition test also saves two text prefixes after encoder-only
+prefill. It first runs the uninterrupted continuation, erases all windows,
+compressed keys, index keys, partial pairs and token history, then imports
+only the framed prefix. It compares all 128 final tail rows, next-token
+logits and three ordered follow-ups for prefixes of 511 and 1,024 rows.
+The final 257-token chunk uses CED. This probe excludes vision, draft
+generation, arbitrary final chunk sizes and remote execution.
 
 The four-layer draft tests relocate inputs to the available residuals.
 Only the 40-layer runs use the production layer positions. The dual and

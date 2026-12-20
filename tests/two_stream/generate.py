@@ -6,10 +6,14 @@ one of the referenced layouts must be audited before updating these guards.
 """
 from pathlib import Path
 import re
+import sys
 
 root = Path(__file__).resolve().parents[2]
 src = root / 'src'
-out = root / 'build/dual'
+if sys.argv[1:] not in ([],['--drafts']):
+    raise SystemExit('Usage: generate.py [--drafts]')
+drafts = bool(sys.argv[1:])
+out = root / ('build/duplex' if drafts else 'build/dual')
 out.mkdir(parents=True, exist_ok=True)
 h = (src/'engine.hpp').read_text()
 s = (src/'engine.mm').read_text()
@@ -47,6 +51,20 @@ s = s[:a]+'''        int physical = i;
 s = once(s,'bool overlap_l14 = (cfg.num_layers > 14);',
          'bool overlap_l14 = (cfg.num_layers > 14 || cfg.test_layout == 14);')
 s = once(s,'if (i == 14 && overlap_l14)', 'if (layers[i].layer_id == 14 && overlap_l14)')
+if drafts:
+    # The four-layer diagnostic observes the last three available residuals.
+    # At 40 layers these are 37, 38 and 39, exactly as in the serving path.
+    for before,after in [
+        ('cfg.num_layers == 40 || cfg.num_layers == 0','cfg.num_layers == 40 || cfg.num_layers == 4'),
+        ('i == 37 || i == 38 || i == 39','i >= cfg.num_layers-3'),
+        ('uint32_t slot = uint32_t(i - 37);','uint32_t slot = uint32_t(i - (cfg.num_layers-3));'),
+        ('i + 1 == 37 || i + 1 == 38 || i + 1 == 39','i + 1 >= cfg.num_layers-3'),
+        ('has_mtp && cfg.num_layers==40 && !order235.empty()','has_mtp && !order235.empty()')
+    ]:
+        s=once(s,before,after)
+    server=(src/'server.mm').read_text()
+    shortlist=server[server.index('        // Build zero-quantization All-ASCII'):server.index('        ds41::DS41Engine eng;')]
+    (out/'shortlist.inc').write_text(shortlist)
 forward = s.index('int32_t DS41Engine::forward(')
 end = s.index('void DS41Engine::flush_mtp(', forward)
 dual = decl.replace('int32_t paired(', 'int32_t DS41Engine::paired(')+''' {
@@ -141,6 +159,26 @@ dual += attention+'''
             }
 '''
 dual += s[s.index('            encode_wo_a(mtl, enc, b_attn_o', forward):end]
+if drafts:
+    dual=once(dual,'M>cfg.max_chunk || has_mtp ||','M>cfg.max_chunk || !has_mtp ||')
+    # Rejected prefixes need the correct lane's odd compressed KV tail.
+    for field in ('kv','gt'):
+        name='b_r2_snap_'+field+'[rs] offset:'
+        dual=once(dual,name+'0',name+'base*512u*4u')
+    # Split both pending hidden tensors before the queue signals completion.
+    # Rows excluded by a later rejection remain available to the ordinary
+    # draft path. It receives the same pending/discarded counts as in serial.
+    marker='        [enc endEncoding];\n        [cb commit];'
+    dual=once(dual,marker,'''        [enc endEncoding];
+        if(!mtp_main_x_ready || !spare.hidden || !spare.mtp_x) std::abort();
+        auto blit=[cb blitCommandEncoder];
+        [blit copyFromBuffer:b_main_hidden sourceOffset:split*15360u*2u
+                    toBuffer:spare.hidden destinationOffset:0 size:(M-split)*15360u*2u];
+        [blit copyFromBuffer:b_mtp_main_x sourceOffset:split*5120u*2u
+                    toBuffer:spare.mtp_x destinationOffset:0 size:(M-split)*5120u*2u];
+        [blit endEncoding];
+        spare.projected=true;
+        [cb commit];''')
 # The serial method uses up to three command buffers per step. Record
 # all three intervals, and fail on an error in any of them.
 serial = s[forward:end]

@@ -3414,7 +3414,7 @@ bool DS41Engine::init(const EngineConfig& config) {
     b_moe_pair_to_s  = mtl.alloc_private_rw(size_t(MC) * 6 * 4);
     b_moe_tiles      = mtl.alloc_private_rw((size_t(MC) * 6 / 16 + 512) * 16);
     b_moe_tiles32    = mtl.alloc_private_rw((size_t(MC) * 6 / 32 + 512) * 16);
-    b_moe_ind_w13    = mtl.alloc_private_rw(32);
+    b_moe_ind_w13    = mtl.alloc_private_rw(48);
     b_moe_ind_w2     = mtl.alloc_private_rw(64);
     b_moe_sorted_out = mtl.alloc_private_rw(size_t(MC) * 6 * 5120 * 2);
     b_moe_dedup      = mtl.alloc_private_rw(32768);
@@ -5601,8 +5601,20 @@ static void encode_moe_ffn_concurrent(DS41Engine& eng, id<MTLComputeCommandEncod
         if (with_hc) membar(mtl, enc);
 
         bool use_v13_moe = (M >= 256u && !(mtl.stable&2));
+        // Tile metadata lives in the decode-only dedup scratch. One trailing
+        // tile of at most eight rows per expert fits in 384 * 16 bytes.
+        // Long chunks already fill the large tiles. Preserve the original
+        // path there, for image rows and for other expert layouts.
+        const bool short_prefill = M < 1024u && mtl.stable == 1 && L.gates_paired &&
+                                   L.n_routed_experts == 384u && L.topk_experts == 6u && !has_img;
+        static constexpr PsoId tile_pso[] = {
+            PSO_prefill_gates_8, PSO_prefill_gates272_16, PSO_prefill_gates272_32,
+            PSO_prefill_down_8, PSO_prefill_down_16, PSO_mxfp4_grouped_w2_mpp_32
+        };
+        static constexpr uint32_t tile_columns[] = {16, 64, 64, 32, 32, 64};
+        static constexpr uint32_t tile_threads[] = {32, 128, 128, 64, 64, 128};
         MoeParams BP{M, L.n_routed_experts, 5120, L.topk_experts, npairs, 10.0f};
-        mtl.set_pso(enc, (mtl.stable&1) ?
+        mtl.set_pso(enc, short_prefill ? PSO_route_short_prefill : (mtl.stable&1) ?
             (use_v13_moe ? PSO_stable_moe_build_buckets_and_tiles_v13 : PSO_stable_moe_build_buckets_and_tiles_v8)
            :(use_v13_moe ? PSO_moe_build_buckets_and_tiles_v13 : PSO_moe_build_buckets_and_tiles_v8));
         mtl.set_buf(enc, b_pair_tok, 0, 0); mtl.set_buf(enc, b_pair_exp, 0, 1);
@@ -5611,43 +5623,54 @@ static void encode_moe_ffn_concurrent(DS41Engine& eng, id<MTLComputeCommandEncod
         mtl.set_buf(enc, eng.b_moe_tiles, 0, 6); mtl.set_buf(enc, eng.b_moe_tiles32, 0, 7);
         mtl.set_buf(enc, eng.b_moe_ind_w13, 0, 8); mtl.set_buf(enc, eng.b_moe_ind_w2, 0, 9);
         mtl.set_bytes(enc, &BP, sizeof(BP), 10);
+        if (short_prefill) {
+            mtl.set_buf(enc, eng.b_moe_dedup, 0, 11);
+            mtl.set_bytes(enc, tile_columns, sizeof(tile_columns), 12);
+        }
         mtl.disp_tg(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
         if (with_hc) membar(mtl, enc);
 
         MoeParams MP13{M, 2304, 5120, L.topk_experts, npairs, 10.0f};
-        if (use_v13_moe) {
-            // Concurrent BM=32 (full + 17..31) and BM=16 (1..16 remainders) -> disjoint rows, ZERO barrier between!
-            mtl.set_pso(enc, L.gates_paired?PSO_prefill_gates272_32:PSO_mxfp4_grouped_w13_swiglu_mpp_32_v13);
-            mtl.set_buf(enc, b_x, 0, 0);
-            mtl.set_buf(enc, L.exp_w1, 0, 1); mtl.set_buf(enc, L.exp_s1, 0, 2);
-            mtl.set_buf(enc, L.exp_w3, 0, 3); mtl.set_buf(enc, L.exp_s3, 0, 4);
-            mtl.set_buf(enc, eng.b_moe_sorted_tok, 0, 5); mtl.set_buf(enc, eng.b_moe_sorted_w, 0, 6);
-            mtl.set_buf(enc, eng.b_moe_tiles32, 0, 7); mtl.set_buf(enc, b_moe_mid, 0, 8);
-            mtl.set_bytes(enc, &MP13, sizeof(MP13), 9);
-            mtl.disp_ind(enc, eng.b_moe_ind_w13, 0, MTLSizeMake(128, 1, 1));
-
-            mtl.set_pso(enc, L.gates_paired?PSO_prefill_gates272_16:PSO_mxfp4_grouped_w13_swiglu_mpp_16);
-            mtl.set_buf(enc, eng.b_moe_tiles, 0, 7);
-            mtl.disp_ind(enc, eng.b_moe_ind_w13, 12, MTLSizeMake(128, 1, 1));
+        auto split_tiles = [&](bool gate) {
+            for (unsigned i=0; i<(use_v13_moe ? 3u : 2u); ++i) {
+                unsigned j = gate ? i : i+3u;
+                mtl.set_pso(enc, tile_pso[j]);
+                mtl.set_buf(enc,i==0 ? eng.b_moe_dedup : i==1 ? eng.b_moe_tiles : eng.b_moe_tiles32,
+                            0,gate ? 7 : 3);
+                mtl.disp_ind(enc,gate ? eng.b_moe_ind_w13 : eng.b_moe_ind_w2,
+                             12*i,MTLSizeMake(tile_threads[j],1,1));
+            }
+        };
+        mtl.set_buf(enc, b_x, 0, 0);
+        mtl.set_buf(enc, L.exp_w1, 0, 1); mtl.set_buf(enc, L.exp_s1, 0, 2);
+        mtl.set_buf(enc, L.exp_w3, 0, 3); mtl.set_buf(enc, L.exp_s3, 0, 4);
+        mtl.set_buf(enc, eng.b_moe_sorted_tok, 0, 5); mtl.set_buf(enc, eng.b_moe_sorted_w, 0, 6);
+        mtl.set_buf(enc, b_moe_mid, 0, 8);
+        mtl.set_bytes(enc, &MP13, sizeof(MP13), 9);
+        if (short_prefill) {
+            split_tiles(true);
         } else {
-            mtl.set_pso(enc, L.gates_paired?PSO_prefill_gates272_16:PSO_mxfp4_grouped_w13_swiglu_mpp_16);
-            mtl.set_buf(enc, b_x, 0, 0);
-            mtl.set_buf(enc, L.exp_w1, 0, 1); mtl.set_buf(enc, L.exp_s1, 0, 2);
-            mtl.set_buf(enc, L.exp_w3, 0, 3); mtl.set_buf(enc, L.exp_s3, 0, 4);
-            mtl.set_buf(enc, eng.b_moe_sorted_tok, 0, 5); mtl.set_buf(enc, eng.b_moe_sorted_w, 0, 6);
-            mtl.set_buf(enc, eng.b_moe_tiles, 0, 7); mtl.set_buf(enc, b_moe_mid, 0, 8);
-            mtl.set_bytes(enc, &MP13, sizeof(MP13), 9);
-            mtl.disp_ind(enc, eng.b_moe_ind_w13, 0, MTLSizeMake(128, 1, 1));
+            // Disjoint tiles, one command per size. The legacy 16-row
+            // indirect command follows the 32-row command only for v13.
+            if (use_v13_moe) {
+                mtl.set_pso(enc, L.gates_paired ? PSO_prefill_gates272_32 : PSO_mxfp4_grouped_w13_swiglu_mpp_32_v13);
+                mtl.set_buf(enc, eng.b_moe_tiles32, 0, 7);
+                mtl.disp_ind(enc, eng.b_moe_ind_w13, 0, MTLSizeMake(128, 1, 1));
+            }
+            mtl.set_pso(enc, L.gates_paired ? PSO_prefill_gates272_16 : PSO_mxfp4_grouped_w13_swiglu_mpp_16);
+            mtl.set_buf(enc, eng.b_moe_tiles, 0, 7);
+            mtl.disp_ind(enc, eng.b_moe_ind_w13, use_v13_moe ? 12 : 0, MTLSizeMake(128, 1, 1));
         }
         if (with_hc) membar(mtl, enc);
 
         MoeParams MP2{M, 5120, 2304, L.topk_experts, npairs, 10.0f};
-        mtl.set_pso(enc, PSO_mxfp4_grouped_w2_mpp_32);
+        if (!short_prefill) mtl.set_pso(enc, PSO_mxfp4_grouped_w2_mpp_32);
         mtl.set_buf(enc, b_moe_mid, 0, 0);
         mtl.set_buf(enc, L.exp_w2, 0, 1); mtl.set_buf(enc, L.exp_s2, 0, 2);
         mtl.set_buf(enc, eng.b_moe_tiles32, 0, 3); mtl.set_buf(enc, eng.b_moe_sorted_out, 0, 4);
         mtl.set_bytes(enc, &MP2, sizeof(MP2), 5);
-        mtl.disp_ind(enc, eng.b_moe_ind_w2, 0, MTLSizeMake(128, 1, 1));
+        if (short_prefill) split_tiles(false);
+        else mtl.disp_ind(enc, eng.b_moe_ind_w2, 0, MTLSizeMake(128, 1, 1));
         if (with_hc) membar(mtl, enc);
 
         mtl.set_pso(enc, PSO_moe_unpermute_add_shared);

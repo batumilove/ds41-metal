@@ -1,15 +1,69 @@
 # ds41-metal
 
-> **This is the `production` branch of a fork.** It carries every modification this
-> deployment made on top of upstream, including prefix KV disk tiers. See
-> [PROVENANCE.md](PROVENANCE.md) for what differs, the reproducible build hash and
-> the test evidence.
+> **Fork development branch.** The deployed reference is `d54dd7f`
+> (candidate375d). Later commits require separate qualification. See
+> [PROVENANCE.md](PROVENANCE.md) for the build hash and evidence.
 
-Bare-metal **C / ARM64 ASM / Objective-C++ / Metal 4** inference server for **100% unquantized** `DeepSeek-V4.1-Flash` (`FP8 + MXFP4 + BF16`) on a single **Apple M3 Ultra (512 GB)** — **416 KB binary, zero quantization, zero Python at runtime**.
+This C, ARM64, Objective-C++ and Metal 4 server runs `DeepSeek-V4.1-Flash`
+at its original FP8, MXFP4 and BF16 checkpoint precision on a 512 GB Apple
+M3 Ultra. Serving uses no Python runtime.
+
+## Serving several agents
+
+There is one physical inference slot. A request releases it when the reply
+finishes, including a tool call. The client runs the tool. Its follow-up
+enters as another request and can reuse an exact cached prefix. No slot is
+reserved between calls. The deployed reference serializes whole requests.
+
+The candidate can alternate two text requests at safe boundaries after
+four seconds of active work. A long prefill chunk can run past the interval.
+The first request keeps its state during the pause. A text Chat Completions
+request can join an ongoing text request. A Responses request may yield to
+such a chat but cannot join as the second request. Images run alone.
+`--no-prefill-yield` turns off both prefill and decode switching.
+
+Streaming requests and chats with at most four output tokens have priority
+until the oldest queued request has waited 12 seconds. That rule chooses
+the next eligible request. It cannot evict two resident sequences.
+
+* Read `GET /v1/capacity` for aggregate queue, pause and wait counters.
+  The normal API authorization applies. A read makes no reservation.
+* Send `X-DS41-Admission: fleet` on each actual request for an atomic
+  admission decision. Busy responses use HTTP 429 and `Retry-After: 5`.
+  Other clients can still queue. Their load counts toward the fleet limit.
+* The ceiling is two requests, dropping to one under pressure. The gate
+  checks the oldest wait and the median of up to ten starts. It enters
+  pressure above 15 seconds (five samples for the median) and recovers
+  after two minutes at or below five seconds or two idle minutes.
+  Generation speed includes pauses. Separate counters report initial wait,
+  suspended time and active time.
+
+## Prefix KV disk tiers
+
+Disk tiers are off by default. Assign private directories with
+`--kv-warm-dir` and `--kv-cold-dir`. Production uses a 2 GiB warm cap,
+1,500,000 MiB cold cap, 900 seconds to cool and `--kv-cold-direct-mb 64`.
+Snapshots at or above that threshold go directly to cold storage when it
+is available. They stay there on a hit. Files contain request state and
+need the same access controls as prompts. Keep diagnostic tiers separate.
+
+## Offline checks
+
+```sh
+make test-queue
+python3 -B tests/test_verifiers.py
+make prefill-verifier slice-verifier dual-verifier duplex-verifier
+```
+
+Building the verifiers does not load weights. See the
+[test guide](tests/VERIFIERS.md) before running a GPU test. The shared
+two-stream verifier is experimental and is excluded from the HTTP server.
 
 ![BugBunny.ai V15 Benchmark Card](docs/benchmark_card.png)
 
-## V15 Benchmarks (`1× Apple M3 Ultra 512 GB`, 100% Unquantized)
+## Historical upstream V15 benchmarks (one 512 GB M3 Ultra)
+
+These upstream measurements predate the fork and its fresh-prompt protocol.
 
 | Workload (`C1`, `stream=true`) | Context | Prefill (PP) | Decode (TG) | Notes |
 | :--- | ---: | ---: | ---: | :--- |
@@ -30,13 +84,13 @@ Bare-metal **C / ARM64 ASM / Objective-C++ / Metal 4** inference server for **10
 ## Requirements
 
 - macOS 26+ with Metal 4 SDK (`clang++`, Xcode Command Line Tools)
-- Apple Silicon Mac with **512 GB unified memory** (pins `294.5 GB` via `MTLResidencySet`, zero swap)
+- Apple Silicon Mac with **512 GB unified memory** (about 314.6 GB pinned for the deployed 262,144-token configuration, plus working space)
 - `DeepSeek-V4.1-Flash` FP8/MXFP4 safetensors checkpoint
 
 ## Quick Start
 
 ```bash
-# 1. Build the 416 KB bare-metal server
+# 1. Build the native server
 make
 
 # 2. Generate tokenizer.bin and engram_tables.bin from your model directory (one-time, ~1s)
@@ -45,7 +99,7 @@ python3 scripts/prepare_assets.py --model-dir /path/to/DeepSeek-V4.1-Flash-FP8
 # 3. Serve OpenAI Chat Completions + Responses API (131K context, native Vision & DSML Tools)
 ./build/ds41-server \
   --model-dir /path/to/DeepSeek-V4.1-Flash-FP8 \
-  --host 0.0.0.0 \
+  --host 127.0.0.1 \
   --port 18088 \
   --max-seq-len 131072
 ```

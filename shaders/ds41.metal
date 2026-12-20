@@ -17611,3 +17611,317 @@ kernel void d400_4_1_4(device const bfloat* x [[buffer(0)]],
     }
 }
 
+// Compact expert tiles for short text prefills.
+kernel void route_short_prefill(
+    device const uint*  pair_tok   [[buffer(0)]],
+    device const uint*  pair_exp   [[buffer(1)]],
+    device const float* pair_w     [[buffer(2)]],
+    device uint*        sorted_tok [[buffer(3)]],
+    device float*       sorted_w   [[buffer(4)]],
+    device uint*        pair_to_s  [[buffer(5)]],
+    device MoeTile*     tiles16    [[buffer(6)]],
+    device MoeTile*     tiles32    [[buffer(7)]],
+    device uint*        ind_w13    [[buffer(8)]],
+    device uint*        ind_w2     [[buffer(9)]],
+    constant MoeParams& P          [[buffer(10)]],
+    device MoeTile*     tiles8     [[buffer(11)]],
+    constant uint*      widths     [[buffer(12)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup atomic_uint counts[384], cursors[384];
+    for (uint e = tid; e < 384u; e += 256u) atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint p = tid; p < P.num_pairs; p += 256u) atomic_fetch_add_explicit(&counts[pair_exp[p]], 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint acc=0, nt32=0, nt16=0, nt8=0;
+        // Stable pair order. Only split the last padded tile per expert.
+        // Retain the original 16-row SwiGLU path below 256 tokens.
+        const uint full=P.M>=256u ? 32u : 16u;
+        for(uint e=0;e<384u;++e){
+            uint count=atomic_load_explicit(&counts[e],memory_order_relaxed);
+            atomic_store_explicit(&cursors[e],acc,memory_order_relaxed);
+            for(uint j=0;j<count;j+=full){
+                const uint len=min(full,count-j);
+                const MoeTile tile={e,acc+j,len,0u};
+                if(len>16u)tiles32[nt32++]=tile;
+                else if(len>8u)tiles16[nt16++]=tile;
+                else tiles8[nt8++]=tile;
+            }
+            acc+=count;
+        }
+        for(uint i=0;i<3;++i){
+            uint n=i==0 ? nt8 : i==1 ? nt16 : nt32;
+            ind_w13[3*i]=2304u/widths[i]; ind_w13[3*i+1]=n; ind_w13[3*i+2]=1;
+            ind_w2[3*i]=5120u/widths[3+i]; ind_w2[3*i+1]=n; ind_w2[3*i+2]=1;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Scatter in ascending pair order so a given token always uses the
+    // same matrix tile even when SIMD groups finish in different orders.
+    threadgroup atomic_uint bitmap[8*384];
+    for(uint start=0;start<P.num_pairs;start+=256u) {
+        uint p=start+tid;
+        bool valid=p<P.num_pairs;
+        uint e=valid?pair_exp[p]:0u;
+        uint warp=tid>>5,lane=tid&31u;
+        for(uint i=tid;i<8u*384u;i+=256u)atomic_store_explicit(&bitmap[i],0u,memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(valid)atomic_fetch_or_explicit(&bitmap[warp*384u+e],1u<<lane,memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint prefix=0,sum=0;
+        if(valid){
+            #pragma unroll
+            for(uint j=0;j<8u;j++){
+                uint bits=atomic_load_explicit(&bitmap[j*384+e],memory_order_relaxed);
+                sum+=popcount(bits);
+                if(j<warp)prefix+=popcount(bits);
+                if(j==warp)prefix+=popcount(bits&((1u<<lane)-1u));
+            }
+            uint target=atomic_load_explicit(&cursors[e],memory_order_relaxed)+prefix;
+            sorted_tok[target]=pair_tok[p];
+            sorted_w[target]=pair_w[p];
+            pair_to_s[p]=target;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(valid && prefix==0u)atomic_fetch_add_explicit(&cursors[e],sum,memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Exact E2M1 * power-of-two E8M0. Each component of every product is BF16.
+inline void unpack_prefill_fp4(threadgroup bfloat* dst, uint2 bits, uchar scale){
+    bfloat sc = decode_e8m0_bf_v8(scale);
+    *reinterpret_cast<threadgroup bfloat4*>(dst+ 0u)=bfloat4(FP4_PAIR_LUT_BF[bits.x&255u],FP4_PAIR_LUT_BF[(bits.x>>8)&255u])*sc;
+    *reinterpret_cast<threadgroup bfloat4*>(dst+ 4u)=bfloat4(FP4_PAIR_LUT_BF[(bits.x>>16)&255u],FP4_PAIR_LUT_BF[bits.x>>24])*sc;
+    *reinterpret_cast<threadgroup bfloat4*>(dst+ 8u)=bfloat4(FP4_PAIR_LUT_BF[bits.y&255u],FP4_PAIR_LUT_BF[(bits.y>>8)&255u])*sc;
+    *reinterpret_cast<threadgroup bfloat4*>(dst+12u)=bfloat4(FP4_PAIR_LUT_BF[(bits.y>>16)&255u],FP4_PAIR_LUT_BF[bits.y>>24])*sc;
+}
+
+kernel void prefill_gates_8(
+    device const bfloat*  X          [[buffer(0)]],
+    device const uchar*   W1         [[buffer(1)]], device const uchar* S1 [[buffer(2)]],
+    device const uchar*   W3         [[buffer(3)]], device const uchar* S3 [[buffer(4)]],
+    device const uint*    sorted_tok [[buffer(5)]],
+    device const float*   sorted_w   [[buffer(6)]],
+    device const MoeTile* tiles      [[buffer(7)]],
+    device bfloat*        Out        [[buffer(8)]],
+    constant MoeParams&   P          [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+
+    constexpr uint BM=8u,BN=16u,SG=1u,BK=32u,NT=32u;
+    const MoeTile tile=tiles[tg.y];
+    const uint n_base=tg.x*BN;
+    const uint K=P.K, Kb=K/32;
+    const ulong es=ulong(tile.exp_id)*ulong(P.N)*Kb;
+    threadgroup float scratch[640];
+    threadgroup bfloat* work=reinterpret_cast<threadgroup bfloat*>(scratch);
+    constexpr auto desc=matmul2d_descriptor(BM,BN,BK,false,true,false,matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<SG>> op;
+    using FragA=tensor<threadgroup bfloat,extents<int32_t,BK,BM>,tensor_inline>;
+    using FragB=tensor<threadgroup bfloat,extents<int32_t,BK,BN>,tensor_inline>;
+    auto c1=op.template get_destination_cooperative_tensor<FragA,FragB,float>();
+    #pragma unroll
+    for(unsigned short i=0;i<c1.get_capacity();++i)c1[i]=0.f;
+
+    auto c3=op.template get_destination_cooperative_tensor<FragA,FragB,float>();
+    #pragma unroll
+    for(unsigned short i=0;i<c3.get_capacity();++i)c3[i]=0.f;
+    device const uchar* panel=tile.exp_id<192u ? W1 : W3;
+    threadgroup uint tokens[BM];
+    for(uint row=tid;row<tile.count;row+=NT)tokens[row]=sorted_tok[tile.start+row];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    for(uint kb=0;kb<K;kb+=BK){
+        threadgroup bfloat* As=work;
+        threadgroup bfloat* B=As+BM*BK;
+        #pragma unroll
+        for(uint j=0;j<(BM*4u+NT-1u)/NT;++j){
+            uint t=tid+j*NT,row=t>>2u,col=(t&3u)*8u;
+            if(row<BM){
+                uint4 a=uint4(0);
+                if(row<tile.count)a=*reinterpret_cast<device const uint4*>(X+ulong(tokens[row])*K+kb+col);
+                *reinterpret_cast<threadgroup uint4*>(As+row*BK+col)=a;
+            }
+        }
+        #pragma unroll
+        for(uint j=0;j<(BN*2u+NT-1u)/NT;++j){
+            uint t=tid+j*NT,row=t>>1u,hi=t&1u;
+            if(row<BN){
+                const uint gn=n_base+row;
+                const ulong so=es+ulong(gn)*Kb+(kb>>5u);
+                threadgroup bfloat* dst=B+row*BK+hi*16u;
+
+                const uint wo=gate_address272(tile.exp_id,gn,(kb>>1u)+hi*8u);
+                uint2 v1=*reinterpret_cast<device const uint2*>(panel+wo);
+                uint2 v3=*reinterpret_cast<device const uint2*>(panel+wo+16384u);
+                unpack_prefill_fp4(dst,v1,scale_code(S1,so,112u));
+                unpack_prefill_fp4(dst+BN*BK,v3,scale_code(S3,so,112u));
+
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto tA=FragA(As,extents<int32_t,BK,BM>());
+        auto tB=FragB(B,extents<int32_t,BK,BN>());
+        op.run(tA,tB,c1);
+
+        auto tC=FragB(B+BN*BK,extents<int32_t,BK,BN>());
+        op.run(tA,tC,c3);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* C1 = scratch;
+    threadgroup float* C3 = scratch + BM * BN;
+    auto tC1 = tensor<threadgroup float, extents<int32_t, BN, BM>, tensor_inline>(C1, extents<int32_t, BN, BM>());
+    auto tC3 = tensor<threadgroup float, extents<int32_t, BN, BM>, tensor_inline>(C3, extents<int32_t, BN, BM>());
+    c1.store(tC1);
+    c3.store(tC3);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < uint(BM * BN); idx += NT) {
+        uint r = idx / BN, c = idx % BN;
+        if (r < tile.count && n_base + c < P.N) {
+            float g = C1[idx], u = C3[idx];
+            if (P.swiglu_limit > 0.0f) { g = min(g, P.swiglu_limit); u = clamp(u, -P.swiglu_limit, P.swiglu_limit); }
+            float rw = sorted_w[tile.start + r];
+            Out[ulong(tile.start + r) * P.N + (n_base + c)] = bfloat((g / (1.0f + exp(-g))) * u * rw);
+        }
+    }
+}
+// Alternate the threadgroup work buffers. The end of each load waits for
+// all threads to finish the previous multiplication before reusing its inputs.
+kernel void prefill_down_8(
+    device const bfloat*  Mid   [[buffer(0)]],
+    device const uchar*   W2    [[buffer(1)]], device const uchar* S2 [[buffer(2)]],
+    device const MoeTile* tiles [[buffer(3)]],
+    device bfloat*        Out   [[buffer(4)]],
+    constant MoeParams&   P     [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+
+    constexpr uint BM=8u,BN=32u,SG=2u,BK=32u,NT=64u;
+    const MoeTile tile=tiles[tg.y];
+    const uint n_base=tg.x*BN;
+    const uint K=P.K, Kh=K/2, Kb=K/32;
+    const ulong es=ulong(tile.exp_id)*ulong(P.N)*Kb;
+    threadgroup float scratch[1280];
+    threadgroup bfloat* work=reinterpret_cast<threadgroup bfloat*>(scratch);
+    constexpr auto desc=matmul2d_descriptor(BM,BN,BK,false,true,false,matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<SG>> op;
+    using FragA=tensor<threadgroup bfloat,extents<int32_t,BK,BM>,tensor_inline>;
+    using FragB=tensor<threadgroup bfloat,extents<int32_t,BK,BN>,tensor_inline>;
+    auto c1=op.template get_destination_cooperative_tensor<FragA,FragB,float>();
+    #pragma unroll
+    for(unsigned short i=0;i<c1.get_capacity();++i)c1[i]=0.f;
+    const ulong ew=ulong(tile.exp_id)*ulong(P.N)*Kh;
+
+    for(uint kb=0;kb<K;kb+=BK){
+        constexpr uint step=(BM+1*BN)*BK;
+        threadgroup bfloat* As=work+((kb>>5u)&1u)*step;
+        threadgroup bfloat* B=As+BM*BK;
+        #pragma unroll
+        for(uint j=0;j<(BM*4u+NT-1u)/NT;++j){
+            uint t=tid+j*NT,row=t>>2u,col=(t&3u)*8u;
+            if(row<BM){
+                uint4 a=uint4(0);
+                if(row<tile.count)a=*reinterpret_cast<device const uint4*>(Mid+ulong(tile.start+row)*K+kb+col);
+                *reinterpret_cast<threadgroup uint4*>(As+row*BK+col)=a;
+            }
+        }
+        #pragma unroll
+        for(uint j=0;j<(BN*2u+NT-1u)/NT;++j){
+            uint t=tid+j*NT,row=t>>1u,hi=t&1u;
+            if(row<BN){
+                const uint gn=n_base+row;
+                const ulong so=es+ulong(gn)*Kb+(kb>>5u);
+                threadgroup bfloat* dst=B+row*BK+hi*16u;
+
+                uint2 v=*reinterpret_cast<device const uint2*>(W2+ew+ulong(gn)*Kh+(kb>>1u)+hi*8u);
+                unpack_prefill_fp4(dst,v,scale_code(S2,so,112u));
+
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto tA=FragA(As,extents<int32_t,BK,BM>());
+        auto tB=FragB(B,extents<int32_t,BK,BN>());
+        op.run(tA,tB,c1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto dest=tensor<threadgroup float,extents<int32_t,BN,BM>,tensor_inline>(scratch,extents<int32_t,BN,BM>());
+    c1.store(dest);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint idx=tid;idx<BM*BN;idx+=NT){
+        uint r=idx/BN,c=idx%BN;
+        if(r<tile.count)Out[ulong(tile.start+r)*P.N+n_base+c]=bfloat(scratch[idx]);
+    }
+}
+
+kernel void prefill_down_16(
+    device const bfloat*  Mid   [[buffer(0)]],
+    device const uchar*   W2    [[buffer(1)]], device const uchar* S2 [[buffer(2)]],
+    device const MoeTile* tiles [[buffer(3)]],
+    device bfloat*        Out   [[buffer(4)]],
+    constant MoeParams&   P     [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+
+    constexpr uint BM=16u,BN=32u,SG=2u,BK=32u,NT=64u;
+    const MoeTile tile=tiles[tg.y];
+    const uint n_base=tg.x*BN;
+    const uint K=P.K, Kh=K/2, Kb=K/32;
+    const ulong es=ulong(tile.exp_id)*ulong(P.N)*Kb;
+    threadgroup float scratch[1536];
+    threadgroup bfloat* work=reinterpret_cast<threadgroup bfloat*>(scratch);
+    constexpr auto desc=matmul2d_descriptor(BM,BN,BK,false,true,false,matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<SG>> op;
+    using FragA=tensor<threadgroup bfloat,extents<int32_t,BK,BM>,tensor_inline>;
+    using FragB=tensor<threadgroup bfloat,extents<int32_t,BK,BN>,tensor_inline>;
+    auto c1=op.template get_destination_cooperative_tensor<FragA,FragB,float>();
+    #pragma unroll
+    for(unsigned short i=0;i<c1.get_capacity();++i)c1[i]=0.f;
+    const ulong ew=ulong(tile.exp_id)*ulong(P.N)*Kh;
+
+    for(uint kb=0;kb<K;kb+=BK){
+        constexpr uint step=(BM+1*BN)*BK;
+        threadgroup bfloat* As=work+((kb>>5u)&1u)*step;
+        threadgroup bfloat* B=As+BM*BK;
+        #pragma unroll
+        for(uint j=0;j<(BM*4u+NT-1u)/NT;++j){
+            uint t=tid+j*NT,row=t>>2u,col=(t&3u)*8u;
+            if(row<BM){
+                uint4 a=uint4(0);
+                if(row<tile.count)a=*reinterpret_cast<device const uint4*>(Mid+ulong(tile.start+row)*K+kb+col);
+                *reinterpret_cast<threadgroup uint4*>(As+row*BK+col)=a;
+            }
+        }
+        #pragma unroll
+        for(uint j=0;j<(BN*2u+NT-1u)/NT;++j){
+            uint t=tid+j*NT,row=t>>1u,hi=t&1u;
+            if(row<BN){
+                const uint gn=n_base+row;
+                const ulong so=es+ulong(gn)*Kb+(kb>>5u);
+                threadgroup bfloat* dst=B+row*BK+hi*16u;
+
+                uint2 v=*reinterpret_cast<device const uint2*>(W2+ew+ulong(gn)*Kh+(kb>>1u)+hi*8u);
+                unpack_prefill_fp4(dst,v,scale_code(S2,so,112u));
+
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto tA=FragA(As,extents<int32_t,BK,BM>());
+        auto tB=FragB(B,extents<int32_t,BK,BN>());
+        op.run(tA,tB,c1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto dest=tensor<threadgroup float,extents<int32_t,BN,BM>,tensor_inline>(scratch,extents<int32_t,BN,BM>());
+    c1.store(dest);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint idx=tid;idx<BM*BN;idx+=NT){
+        uint r=idx/BN,c=idx%BN;
+        if(r<tile.count)Out[ulong(tile.start+r)*P.N+n_base+c]=bfloat(scratch[idx]);
+    }
+}

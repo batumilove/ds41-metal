@@ -1,0 +1,55 @@
+# Engine verifier guide
+
+Build from the repository root on Apple Silicon with the Metal 4 SDK.
+Use an isolated machine or an approved maintenance period with memory
+headroom. A four-layer probe still pins tens of gigabytes. All probes use
+synthetic sequences, the local model directory and the normal shader path.
+They neither listen on a port nor use the production disk tiers.
+
+```sh
+make prefill-verifier slice-verifier dual-verifier duplex-verifier
+make test-queue
+make test-metal
+python3 -B tests/test_verifiers.py
+```
+
+Use a fresh private directory to capture each trial. The following examples
+assume `WEIGHTS` points to the prepared model directory including
+`tokenizer.bin` and `engram_tables.bin`.
+
+```sh
+set -eu
+umask 077
+trial=$(mktemp -d)
+build/prefill/verify "$WEIGHTS" 4 2 259763 >"$trial/prefill.log" 2>&1
+python3 -B tests/prefill/summarize.py "$trial/prefill.log"
+build/slice/verify "$WEIGHTS" 4 791213 >"$trial/slice.log" 2>&1
+tail -1 "$trial/slice.log"
+build/dual/verify "$WEIGHTS" 4 1 968215 0 >"$trial/dual.log" 2>&1
+python3 -B tests/two_stream/summarize.py "$trial/dual.log"
+build/duplex/verify "$WEIGHTS" 4 12 981147 >"$trial/duplex.log" 2>&1
+python3 -B tests/two_stream/duplex_summary.py "$trial/duplex.log"
+```
+
+`make test-metal` compiles the library and the pipeline table through
+the same runtime APIs as the server without loading the model or submitting
+any Metal commands.
+
+The 40-layer variants require an exclusive window. The operations runner
+sets `EXCLUSIVE_DUAL_TEST` only after checking that the production service
+has stopped. Keep assertions enabled in Python and C++. Never treat an
+incomplete log or successful build as a passing comparison.
+
+| Probe | Comparison | Scope |
+| --- | --- | --- |
+| prefill | Both expert dispatches against the earlier dispatches in alternating order | Twelve lengths from 15 to 2,048, plus ordered steps of widths one to seven. Every BF16 hidden value, last prefill logits and all continuation logits. CED disabled. |
+| slice | Isolated and interleaved generations, including cancellation | Real request gate and generation loop, forced frequent switches, independent RNG and sequence state |
+| dual | Serial and packed target forwards with both orders | Four pairs of context lengths, 15 width pairs each, then independent one-row continuations. Full logits and BF16 hidden values. |
+| duplex | Two independent five-slot drafts with serial or paired target verification | Two synthetic workloads, greedy and sampled, rejections and odd-tail rollbacks. Compare proposals, full logits, hidden values, RNG state, emitted IDs and commit lengths. Timing replays omit the full-array copies. |
+
+The four-layer draft tests relocate inputs to the available residuals.
+Only the 40-layer runs use the production layer positions. The dual and
+duplex drivers generate test-only engine code. They exclude HTTP, tree
+decisions, disk and shared-prefix work. Their throughput ratios describe
+those experiments only. The fresh-generation protocol measures the
+unmodified HTTP server separately and counts all attempts.

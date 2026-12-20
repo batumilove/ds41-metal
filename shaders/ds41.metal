@@ -17314,3 +17314,300 @@ kernel void small345_2_project_3_2_1_1_9(
 
 
 
+
+kernel void g400_2_1_1(device const bfloat* x [[buffer(0)]],
+             device const uchar* W1 [[buffer(1)]],device const uchar* S1 [[buffer(2)]],
+             device const uchar* W3 [[buffer(3)]],device const uchar* S3 [[buffer(4)]],
+             device const DedupExp* d [[buffer(5)]],device bfloat* out [[buffer(6)]],
+             constant MoeParams& p [[buffer(7)]],uint l [[thread_index_in_simdgroup]],
+             uint sg [[simdgroup_index_in_threadgroup]],uint2 tg [[threadgroup_position_in_grid]],
+             constant uint* desc [[buffer(8)]],uint nt [[simdgroups_per_threadgroup]]){
+    uint rb=(tg.x*nt+sg)*2u;
+    device const DedupExp& e=d[tg.y];
+    uint rem=e.count;
+    uint m=desc[e.exp_id];
+    uint offset=m&0x7fffffffu;
+    if(m>>31){
+        {
+            project_gates272<2,1,1,true,true,true,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+    }else{
+        {
+            project_gates272<2,1,1,true,true,false,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+    }
+}
+
+kernel void g400_2_1_2(device const bfloat* x [[buffer(0)]],
+             device const uchar* W1 [[buffer(1)]],device const uchar* S1 [[buffer(2)]],
+             device const uchar* W3 [[buffer(3)]],device const uchar* S3 [[buffer(4)]],
+             device const DedupExp* d [[buffer(5)]],device bfloat* out [[buffer(6)]],
+             constant MoeParams& p [[buffer(7)]],uint l [[thread_index_in_simdgroup]],
+             uint sg [[simdgroup_index_in_threadgroup]],uint2 tg [[threadgroup_position_in_grid]],
+             constant uint* desc [[buffer(8)]],uint nt [[simdgroups_per_threadgroup]]){
+    uint rb=(tg.x*nt+sg)*2u;
+    device const DedupExp& e=d[tg.y];
+    uint rem=e.count;
+    uint m=desc[e.exp_id];
+    uint offset=m&0x7fffffffu;
+    if(m>>31){
+        if(rem==1u){
+            project_gates272<2,1,1,true,true,true,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        {
+            project_gates272<2,1,2,true,true,true,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+    }else{
+        if(rem==1u){
+            project_gates272<2,1,1,true,true,false,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        {
+            project_gates272<2,1,2,true,true,false,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+    }
+}
+
+kernel void g400_2_1_3(device const bfloat* x [[buffer(0)]],
+             device const uchar* W1 [[buffer(1)]],device const uchar* S1 [[buffer(2)]],
+             device const uchar* W3 [[buffer(3)]],device const uchar* S3 [[buffer(4)]],
+             device const DedupExp* d [[buffer(5)]],device bfloat* out [[buffer(6)]],
+             constant MoeParams& p [[buffer(7)]],uint l [[thread_index_in_simdgroup]],
+             uint sg [[simdgroup_index_in_threadgroup]],uint2 tg [[threadgroup_position_in_grid]],
+             constant uint* desc [[buffer(8)]],uint nt [[simdgroups_per_threadgroup]]){
+    uint rb=(tg.x*nt+sg)*2u;
+    device const DedupExp& e=d[tg.y];
+    uint rem=e.count;
+    uint m=desc[e.exp_id];
+    uint offset=m&0x7fffffffu;
+    if(m>>31){
+        if(rem==1u){
+            project_gates272<2,1,1,true,true,true,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        if(rem==2u){
+            project_gates272<2,1,2,true,true,true,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        {
+            project_gates272<2,1,3,true,true,true,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+    }else{
+        if(rem==1u){
+            project_gates272<2,1,1,true,true,false,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        if(rem==2u){
+            project_gates272<2,1,2,true,true,false,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        {
+            project_gates272<2,1,3,true,true,false,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+    }
+}
+
+kernel void g400_2_1_4(device const bfloat* x [[buffer(0)]],
+             device const uchar* W1 [[buffer(1)]],device const uchar* S1 [[buffer(2)]],
+             device const uchar* W3 [[buffer(3)]],device const uchar* S3 [[buffer(4)]],
+             device const DedupExp* d [[buffer(5)]],device bfloat* out [[buffer(6)]],
+             constant MoeParams& p [[buffer(7)]],uint l [[thread_index_in_simdgroup]],
+             uint sg [[simdgroup_index_in_threadgroup]],uint2 tg [[threadgroup_position_in_grid]],
+             constant uint* desc [[buffer(8)]],uint nt [[simdgroups_per_threadgroup]]){
+    uint rb=(tg.x*nt+sg)*2u;
+    device const DedupExp& e=d[tg.y];
+    uint rem=e.count;
+    uint m=desc[e.exp_id];
+    uint offset=m&0x7fffffffu;
+    if(m>>31){
+        if(rem==1u){
+            project_gates272<2,1,1,true,true,true,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        if(rem==2u){
+            project_gates272<2,1,2,true,true,true,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        if(rem==3u){
+            project_gates272<2,1,3,true,true,true,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        {
+            project_gates272<2,1,4,true,true,true,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+    }else{
+        if(rem==1u){
+            project_gates272<2,1,1,true,true,false,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        if(rem==2u){
+            project_gates272<2,1,2,true,true,false,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        if(rem==3u){
+            project_gates272<2,1,3,true,true,false,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        {
+            project_gates272<2,1,4,true,true,false,64,64,2>(x,W1,S1+offset,W3,S3+offset,e,out,p,l,rb,0u);
+            return;
+        }
+    }
+}
+
+kernel void d400_4_1_1(device const bfloat* x [[buffer(0)]],
+             device const uchar* W1 [[buffer(1)]],device const uchar* S1 [[buffer(2)]],
+
+             device const DedupExp* d [[buffer(3)]],device bfloat* out [[buffer(4)]],
+             constant MoeParams& p [[buffer(5)]],uint l [[thread_index_in_simdgroup]],
+             uint sg [[simdgroup_index_in_threadgroup]],uint2 tg [[threadgroup_position_in_grid]],
+             constant uint* desc [[buffer(6)]],uint nt [[simdgroups_per_threadgroup]]){
+    uint rb=(tg.x*nt+sg)*4u;
+    device const DedupExp& e=d[tg.y];
+    uint rem=e.count;
+    uint m=desc[e.exp_id];
+    uint offset=m&0x7fffffffu;
+    if(m>>31){
+        {
+            band69<4,1,1,false,true,true>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+    }else{
+        {
+            band69<4,1,1,false,true,false>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+    }
+}
+
+kernel void d400_4_1_2(device const bfloat* x [[buffer(0)]],
+             device const uchar* W1 [[buffer(1)]],device const uchar* S1 [[buffer(2)]],
+
+             device const DedupExp* d [[buffer(3)]],device bfloat* out [[buffer(4)]],
+             constant MoeParams& p [[buffer(5)]],uint l [[thread_index_in_simdgroup]],
+             uint sg [[simdgroup_index_in_threadgroup]],uint2 tg [[threadgroup_position_in_grid]],
+             constant uint* desc [[buffer(6)]],uint nt [[simdgroups_per_threadgroup]]){
+    uint rb=(tg.x*nt+sg)*4u;
+    device const DedupExp& e=d[tg.y];
+    uint rem=e.count;
+    uint m=desc[e.exp_id];
+    uint offset=m&0x7fffffffu;
+    if(m>>31){
+        if(rem==1u){
+            band69<4,1,1,false,true,true>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        {
+            band69<4,1,2,false,true,true>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+    }else{
+        if(rem==1u){
+            band69<4,1,1,false,true,false>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        {
+            band69<4,1,2,false,true,false>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+    }
+}
+
+kernel void d400_4_1_3(device const bfloat* x [[buffer(0)]],
+             device const uchar* W1 [[buffer(1)]],device const uchar* S1 [[buffer(2)]],
+
+             device const DedupExp* d [[buffer(3)]],device bfloat* out [[buffer(4)]],
+             constant MoeParams& p [[buffer(5)]],uint l [[thread_index_in_simdgroup]],
+             uint sg [[simdgroup_index_in_threadgroup]],uint2 tg [[threadgroup_position_in_grid]],
+             constant uint* desc [[buffer(6)]],uint nt [[simdgroups_per_threadgroup]]){
+    uint rb=(tg.x*nt+sg)*4u;
+    device const DedupExp& e=d[tg.y];
+    uint rem=e.count;
+    uint m=desc[e.exp_id];
+    uint offset=m&0x7fffffffu;
+    if(m>>31){
+        if(rem==1u){
+            band69<4,1,1,false,true,true>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        if(rem==2u){
+            band69<4,1,2,false,true,true>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        {
+            band69<4,1,3,false,true,true>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+    }else{
+        if(rem==1u){
+            band69<4,1,1,false,true,false>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        if(rem==2u){
+            band69<4,1,2,false,true,false>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        {
+            band69<4,1,3,false,true,false>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+    }
+}
+
+kernel void d400_4_1_4(device const bfloat* x [[buffer(0)]],
+             device const uchar* W1 [[buffer(1)]],device const uchar* S1 [[buffer(2)]],
+
+             device const DedupExp* d [[buffer(3)]],device bfloat* out [[buffer(4)]],
+             constant MoeParams& p [[buffer(5)]],uint l [[thread_index_in_simdgroup]],
+             uint sg [[simdgroup_index_in_threadgroup]],uint2 tg [[threadgroup_position_in_grid]],
+             constant uint* desc [[buffer(6)]],uint nt [[simdgroups_per_threadgroup]]){
+    uint rb=(tg.x*nt+sg)*4u;
+    device const DedupExp& e=d[tg.y];
+    uint rem=e.count;
+    uint m=desc[e.exp_id];
+    uint offset=m&0x7fffffffu;
+    if(m>>31){
+        if(rem==1u){
+            band69<4,1,1,false,true,true>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        if(rem==2u){
+            band69<4,1,2,false,true,true>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        if(rem==3u){
+            band69<4,1,3,false,true,true>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        {
+            band69<4,1,4,false,true,true>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+    }else{
+        if(rem==1u){
+            band69<4,1,1,false,true,false>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        if(rem==2u){
+            band69<4,1,2,false,true,false>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        if(rem==3u){
+            band69<4,1,3,false,true,false>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+        {
+            band69<4,1,4,false,true,false>(x,W1,S1+offset,W1,S1+offset,e,out,p,l,rb,0u);
+            return;
+        }
+    }
+}
+

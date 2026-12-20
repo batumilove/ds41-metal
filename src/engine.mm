@@ -5553,8 +5553,11 @@ static void encode_moe_ffn_concurrent(DS41Engine& eng, id<MTLComputeCommandEncod
 
         MoeParams MP13{M, 2304, 5120, L.topk_experts, npairs, 10.0f};
         const bool do69_13=L.gates_paired || (L.view1 && MGP.wide_w2);
+        // An expert can receive at most one assignment per input row.
+        const bool narrow426=mtl.ordered && L.topk_experts==6 &&
+            L.gates_paired && MGP.wide_w2 && M>=1u && M<=4u;
         if(do69_13)mtl.set_bytes(enc,L.idx13,sizeof(L.idx13),8);
-        mtl.set_pso(enc, L.gates_paired?PSO_apply_gates272:do69_13?PSO_band125_w13_9:((mtl.optimized_experts&1u)?PSO_m16_w13_2_2_6_1:PSO_mxfp4_moe_w13_dedup_v13));
+        mtl.set_pso(enc, narrow426?PsoId(PSO_g400_2_1_1+M-1u):L.gates_paired?PSO_apply_gates272:do69_13?PSO_band125_w13_9:((mtl.optimized_experts&1u)?PSO_m16_w13_2_2_6_1:PSO_mxfp4_moe_w13_dedup_v13));
         mtl.set_buf(enc, b_x, 0, 0);
         mtl.set_buf(enc, L.exp_w1, 0, 1); mtl.set_buf(enc, do69_13?L.view1:L.exp_s1, 0, 2);
         mtl.set_buf(enc, L.exp_w3, 0, 3); mtl.set_buf(enc, do69_13?L.view3:L.exp_s3, 0, 4);
@@ -5566,7 +5569,7 @@ static void encode_moe_ffn_concurrent(DS41Engine& eng, id<MTLComputeCommandEncod
         MoeParams MP2{M, 5120, 2304, L.topk_experts, npairs, 10.0f};
         const bool do69_2=L.view2 && MGP.wide_w2;
         if(do69_2)mtl.set_bytes(enc,L.idx2,sizeof(L.idx2),6);
-        mtl.set_pso(enc, do69_2?PSO_s69_w2_4_1_4_1:(MGP.wide_w2?PSO_m16_w2_4_1_4_1:PSO_mxfp4_moe_w2_dedup_v13));
+        mtl.set_pso(enc, (narrow426 && do69_2)?PsoId(PSO_d400_4_1_1+M-1u):do69_2?PSO_s69_w2_4_1_4_1:(MGP.wide_w2?PSO_m16_w2_4_1_4_1:PSO_mxfp4_moe_w2_dedup_v13));
         mtl.set_buf(enc, b_moe_mid, 0, 0);
         mtl.set_buf(enc, L.exp_w2, 0, 1); mtl.set_buf(enc, do69_2?L.view2:L.exp_s2, 0, 2);
         mtl.set_buf(enc, eng.b_moe_dedup, 0, 3); mtl.set_buf(enc, eng.b_moe_sorted_out, 0, 4);

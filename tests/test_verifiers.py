@@ -70,7 +70,9 @@ class Diagnostics(unittest.TestCase):
                'CUT prompt=127 plain_s=1.9 framed_s=2.3',
                'CUT prompt=258 plain_s=2.7 framed_s=3.2',
                'CUT prompt=1027 plain_s=4.7 framed_s=5.1',
+               'FRAME rows=511 bytes=6890572 sha256='+'a'*64,
                'PREFIX rows=511 bytes=6890572 tail=257 BF16=701440 logits=1292800',
+               'FRAME rows=1024 bytes=8536144 sha256='+'f'*64,
                'PREFIX rows=1024 bytes=8536144 tail=257 BF16=701440 logits=1292800',
                'VERIFIED partition layers=40 seed=60231 frames=33 bytes=63644580 '
                'BF16=7951360 logits=18616320 leaves=4,5 rollback=3,3']
@@ -79,10 +81,11 @@ class Diagnostics(unittest.TestCase):
             ('leaves=4,5','leaves=5,4'),('63644580','63644581'),('3.2','0.0'),
             ('seed=60231 cut','seed=60232 cut'),('18616320','1861632'),
             ('rows=511','rows=512'),('8536144','8536143'),('701440','701441'),
-            ('tail=257','tail=128'),('1292800','12928'),('layers=40','layers=4')])
+            ('tail=257','tail=128'),('1292800','12928'),('layers=40','layers=4'),
+            ('sha256=aaa','sha256=zbb')])
         self.assertEqual((result['cut'],result['frames']),(14,33))
         self.assertEqual([s['rows'] for s in result['prefix_trials']],[511,1024])
-        reduced=[s.replace('layers=40','layers=4') for s in lines if not s.startswith('PREFIX ')]
+        reduced=[s.replace('layers=40','layers=4') for s in lines if not s.startswith(('PREFIX ','FRAME '))]
         self.assertEqual(self.validate(partition.read,reduced,[('layers=4','layers=40')])['prefix_trials'],[])
 
     def test_prefill(self):

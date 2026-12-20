@@ -87,13 +87,16 @@ static void erase_prefix(ds41::DS41Engine& e) {
     assert(cb.status==MTLCommandBufferStatusCompleted);
 }
 
-static void check_prefix(ds41::DS41Engine& e, std::mt19937& rng, Prefix p) {
+static void check_prefix(ds41::DS41Engine& e, int seed, Prefix p) {
+    // Independent of the number of steps in the full-model experiment.
+    std::mt19937 rng(unsigned(seed)^p.rows);
     constexpr std::array<uint32_t,4> continuation{Prefix::continuation,1,3,5};
     std::vector<int32_t> ids(p.rows+Prefix::continuation+9);
     for(auto& t:ids)t=512+rng()%95123;
     e.test_partition=false;
     e.reset_kv();
-    assert(e.cfg.ced_prefill && e.cfg.num_layers==40 && e.cfg.max_seq_len>=ids.size());
+    assert(e.cfg.ced_prefill && (e.cfg.num_layers==40 || e.cfg.num_layers==21)
+           && e.cfg.max_seq_len>=ids.size());
     assert(e.forward(ids.data(),p.rows,0,false,false,nullptr,false,1)==0);
     e.wait_engram_prefetch();
     assert(e.live_tokens.size()==p.rows);
@@ -102,6 +105,12 @@ static void check_prefix(ds41::DS41Engine& e, std::mt19937& rng, Prefix p) {
     ds41::partition::Bytes frame;
     std::span<const int32_t> tokens{ids.data(),p.rows};
     assert(ds41::partition::pack(p,tokens,{(const uint8_t*)outgoing.contents,p.activations()},frame));
+    std::printf("FRAME rows=%u bytes=%zu sha256=",p.rows,frame.size());
+    for(size_t i=frame.size()-ds41::partition::digest;i<frame.size();++i)
+        std::printf("%02x",unsigned(frame[i]));
+    std::puts("");
+    std::fflush(stdout);
+    if(e.cfg.num_layers==21) return;
     std::array<Outputs,continuation.size()> expected;
     size_t bf16=0,logits=0;
     for(unsigned pass=0;pass<2;pass++) {
@@ -135,21 +144,66 @@ static void check_prefix(ds41::DS41Engine& e, std::mt19937& rng, Prefix p) {
     std::fflush(stdout);
 }
 
+static void inventory(const ds41::SafetensorsRepo& repo) {
+    assert(repo.shard_files.size()==47 && repo.tensors.size()==46722);
+    size_t total=0;
+    std::array<size_t,21> count{};
+    for(const auto& [name,t]:repo.tensors){
+        total+=t.nbytes;
+        if(name=="embed.weight") continue;
+        unsigned i;
+        int used=-1;
+        assert(std::sscanf(name.c_str(),"layers.%u.%n",&i,&used)==1 && used>0 && i<=20);
+        if(i==20) {
+            auto s=name.substr(used);
+            assert(s=="attn_norm.weight" || s=="attn.compressor.wkv.weight"
+                   || s=="attn.compressor.norm.weight" || s=="attn.indexer.wk.weight"
+                   || s=="attn.indexer.k_norm.weight");
+        }
+        ++count[i];
+    }
+    assert(total==352240888048ULL && repo.tensors.count("embed.weight") && count[20]==5);
+    for(unsigned i=0;i<20;++i) assert(count[i]>=2334);
+}
+
 int main(int argc,char** argv) { @autoreleasepool {
     if(argc!=4)return 2;
+    if(std::string(argv[2])=="inventory") {
+        ds41::SafetensorsRepo repo;
+        if(!repo.load_index(argv[1])) return 3;
+        inventory(repo);
+        std::puts("VERIFIED producer inventory inputs=46722 sources=47 bytes=352240888048");
+        return 0;
+    }
     int layers=std::atoi(argv[2]),seed=std::atoi(argv[3]);
-    if((layers!=4&&!(layers==40&&std::getenv("EXCLUSIVE_DUAL_TEST")))||seed<1)return 2;
+    if((layers!=4&&!((layers==40 || layers==21)&&std::getenv("EXCLUSIVE_DUAL_TEST")))||seed<1)return 2;
     ds41::EngineConfig cfg;
     cfg.model_dir=argv[1];cfg.engram_bin=cfg.model_dir+"/engram_tables.bin";
-    cfg.num_layers=layers;cfg.max_chunk=2048;cfg.max_seq_len=4096;
-    cfg.load_lm_head=true;
+    cfg.num_layers=layers;cfg.max_chunk=layers==4?2048:8192;cfg.max_seq_len=layers==4?4096:262144;
+    cfg.load_lm_head=layers!=21;
     cfg.load_mtp=cfg.load_vision=false;
-    cfg.ced_prefill=layers==40;
+    cfg.ced_prefill=layers!=4;
     ds41::DS41Engine e;
+    if(layers==21) {
+        ds41::SafetensorsRepo repo;
+        if(!repo.load_index(argv[1]))return 3;
+        inventory(repo);
+    }
     if(!e.init(cfg)||e.has_mtp||e.kv_disk_on||e.radius113!=0)return 3;
+    e.mtl.multi=2;
+    if(layers==21) {
+        inventory(e.repo);
+        assert(!e.head_w && !e.norm_w && !e.vision.enabled && e.mtl.residency_set);
+        for(Prefix p:{Prefix{1,4,1,511},Prefix{2,5,1,1024}})
+            @autoreleasepool {check_prefix(e,seed,p);}
+        std::printf("VERIFIED producer seed=%d frames=2 inputs=%zu pinned_bytes=%llu "
+                    "allocated_bytes=%llu max_seq=%u chunk=%u\n",seed,e.repo.tensors.size(),
+                    (unsigned long long)e.mtl.residency_set.allocatedSize,
+                    (unsigned long long)e.mtl.device.currentAllocatedSize,cfg.max_seq_len,cfg.max_chunk);
+        return 0;
+    }
     const size_t cut=(layers==4)?2:14;
     assert(e.layers.at(cut).layer_id==14 && e.layers.at(cut).engram_slot==1);
-    e.mtl.multi=2;
     std::mt19937 rng(seed);
     size_t frames=0,bytes=0,num_hidden=0,num_logits=0;
     unsigned leaves[2]{},rolls[2]{};
@@ -198,7 +252,7 @@ int main(int argc,char** argv) { @autoreleasepool {
     assert(frames==e.frames_received && bytes==e.frame_bytes);
     if(layers==40){
         for(Prefix p:{Prefix{1,4,1,511},Prefix{2,5,1,1024}})
-            @autoreleasepool {check_prefix(e,rng,p);}
+            @autoreleasepool {check_prefix(e,seed,p);}
     }
     std::printf("VERIFIED partition layers=%d seed=%d frames=%zu bytes=%zu BF16=%zu logits=%zu leaves=%u,%u rollback=%u,%u\n",
         layers,seed,frames,bytes,num_hidden,num_logits,leaves[0],leaves[1],rolls[0],rolls[1]);

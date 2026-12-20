@@ -1073,7 +1073,7 @@ struct MetalCtx {
             [residency_set commit];
             [residency_set requestResidency];
             [queue addResidencySet:residency_set];
-            std::printf("Pinned %zu Metal buffers (%.1f GB / %.1f GB max working set) in MTLResidencySet\n",
+            std::printf("Pinned %zu Metal buffers (%.1f GiB / %.1f GiB max working set) in MTLResidencySet\n",
                         all_buf_cnt,
                         double(residency_set.allocatedSize) / (1024.0 * 1024.0 * 1024.0),
                         double(device.recommendedMaxWorkingSetSize) / (1024.0 * 1024.0 * 1024.0));

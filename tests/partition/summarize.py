@@ -26,7 +26,10 @@ def read(path):
     assert lines[-1]==summary and sum(x.startswith('VERIFIED ') for x in lines)==1
     results=[x for x in lines if x.startswith('CUT ')]
     prefixes=[x for x in lines if x.startswith('PREFIX ')]
-    assert len(results)==n and results+prefixes==lines[lines.index(header)+1:-1]
+    fingerprints=[x for x in lines if x.startswith('FRAME ')]
+    assert len(results)==n and len(fingerprints)==len(prefixes)
+    extra=[v for pair in zip(fingerprints,prefixes) for v in pair]
+    assert results+extra==lines[lines.index(header)+1:-1]
     states=[]
     for rows in ([511,1024] if layers==40 else []):
         payload=rows*4+20*256*1024+3*2*512*4+(3*(rows//2)+rows)*1280
@@ -34,6 +37,9 @@ def read(path):
                            logits=(1+1+3+5)*129280))
     assert prefixes==['PREFIX rows={rows} bytes={bytes} tail={tail} BF16={BF16} logits={logits}'.format(**s)
                       for s in states]
+    for frame,s in zip(fingerprints,states):
+        marker='FRAME rows={rows} bytes={bytes} sha256='.format(**s)
+        assert re.fullmatch(marker+'[0-9a-f]{64}',frame)
     times=[]
     for prompt,line in zip(prompts,results):
         sample=re.fullmatch(r'CUT prompt=(\d+) plain_s=([\d.]+) framed_s=([\d.]+)',line)

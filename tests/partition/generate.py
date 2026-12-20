@@ -25,6 +25,23 @@ a=s.index('        L.layer_id = i;')
 b=s.index('        load_layer_common(mtl, repo, p, L);',a)
 s=s[:a]+'''        const int physical=cfg.num_layers==4 && i>=2 ? i+12 : i;
 '''+re.sub(r'\bi\b','physical',s[a:b])+s[b:]
+# The isolated prefix producer needs layer 20's normalization and the
+# compressor and index keys, but none of its query or expert weights.
+# These changes apply solely to the verifier and only to its 21-layer mode.
+s=once(s,'    norm_w  = load_buf(mtl, repo, "norm.weight");',
+         '    if (cfg.num_layers!=21) norm_w = load_buf(mtl, repo, "norm.weight");')
+s=once(s,'        load_layer_common(mtl, repo, p, L);',
+         '''        if(cfg.num_layers==21 && i==20) {
+            L.attn_norm=load_buf(mtl,repo,p+"attn_norm.weight");
+        } else load_layer_common(mtl, repo, p, L);''')
+s=once(s,'        if (L.is_index_source) {\n            L.idx_wq_b',
+         '        if (L.is_index_source && !(cfg.num_layers==21 && i==20)) {\n            L.idx_wq_b')
+s=once(s,'        mtl.ordered=(return_all_logits || gpu_ms_out!=nullptr) && M<=12;',
+         '''        if(cfg.num_layers==21 && (ced_mode!=1 || !cfg.ced_prefill || cfg.load_lm_head ||
+                cfg.load_vision || has_mtp || seed_mtp_kv || image_spans || trunk_len ||
+                return_all_logits || M>cfg.max_chunk || M<=128 || start_pos>cfg.max_seq_len-M))
+            std::abort();
+        mtl.ordered=(return_all_logits || gpu_ms_out!=nullptr) && M<=12;''')
 s=once(s,'bool overlap_l14 = (cfg.num_layers > 14);',
          'bool overlap_l14 = (cfg.num_layers > 14 || cfg.num_layers == 4);')
 s=once(s,'b_x             = mtl.alloc_private_rw','b_x             = mtl.alloc_shared')

@@ -99,7 +99,7 @@ These upstream measurements predate the fork and its fresh-prompt protocol.
 ## Requirements
 
 - macOS 26+ with Metal 4 SDK (`clang++`, Xcode Command Line Tools)
-- Apple Silicon Mac with **512 GB unified memory** (about 314.6 GB pinned for the deployed 262,144-token configuration, plus working space)
+- Apple Silicon Mac with **512 GB unified memory** (about 314.6 GiB pinned for the deployed 262,144-token configuration, plus working space)
 - `DeepSeek-V4.1-Flash` FP8/MXFP4 safetensors checkpoint
 
 ## Quick Start

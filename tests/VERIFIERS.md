@@ -51,7 +51,8 @@ python3 -B tests/partition/summarize.py "$trial/partition.log"
 the same runtime APIs as the server without loading the model or submitting
 any Metal commands.
 
-The 40-layer variants require an exclusive window. The operations runner
+The 40-layer variants and the 21-layer prefix producer require an exclusive
+window. The operations runner
 sets `EXCLUSIVE_DUAL_TEST` only after checking that the production service
 has stopped. Keep assertions enabled in Python and C++. Never treat an
 incomplete log or successful build as a passing comparison.
@@ -69,7 +70,7 @@ physical layers 0, 1, 14 and 15. At forty layers the cut follows layer 13.
 Both sides have the same token history and their local KV state. Each
 frame includes row IDs, tree shape, sequence, epoch, step, position and a
 SHA-256 integrity check. This trial does not implement a network transport,
-peer authentication, two-device rollback or a partial checkpoint loader.
+peer authentication or two-device rollback.
 Local timings include synchronization and copies. They cannot predict
 throughput between two Macs.
 
@@ -80,6 +81,21 @@ only the framed prefix. It compares all 128 final tail rows, next-token
 logits and three ordered follow-ups for prefixes of 511 and 1,024 rows.
 The final 257-token chunk uses CED. This probe excludes vision, draft
 generation, arbitrary final chunk sizes and remote execution.
+
+The independent 21-layer mode of the partition verifier accepts only a
+filtered index of 46,722 tensors from the prepared 1214 checkpoint. It
+loads the input embedding, layers 0 through 19, and only the normalization,
+compressor and index-key tensors at layer 20. The generator applies these
+changes in the verifier build directory. The production loader stays
+unchanged. Use `inventory` in place of the layer count for a metadata-only
+check of the filtered directory without initializing Metal.
+
+Use seed 60231 for both runs. Both encoders use the same deterministic
+prefixes, an 8,192-row chunk and a 262,144-row context limit. Compare the
+two ordered `FRAME` lengths and SHA-256 digests and require both completion
+records. The isolated producer reports the byte counts of its residency
+set and device allocations at the end of the test. Check peak system memory
+and storage pressure separately before trying a smaller Mac.
 
 The slice driver's `inputs-only` mode validates the ten synthetic prompts
 using only the tokenizer. The first full-model pair contains 8,449 and

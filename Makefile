@@ -6,10 +6,35 @@ LDFLAGS  := -framework Accelerate -framework Metal -framework Foundation -framew
 
 all: build/ds41-server
 
-build/ds41-server: src/safetensors.hpp src/metal_ctx.hpp src/arm64_kernels.h src/engram_hash.hpp src/tokenizer.hpp src/vision.hpp src/engine.hpp src/engine.mm src/server.mm src/tool_draft.hpp src/sampling.hpp src/tokenizer_split.mm src/tokenizer_split.hpp shaders/ds41.metal
-	mkdir -p build
+build/ds41-server: src/request_gate.hpp src/safetensors.hpp src/metal_ctx.hpp src/arm64_kernels.h src/engram_hash.hpp src/tokenizer.hpp src/vision.hpp src/engine.hpp src/engine.mm src/server.mm src/tool_draft.hpp src/sampling.hpp src/tokenizer_split.mm src/tokenizer_split.hpp shaders/ds41.metal
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc src/engine.mm src/server.mm src/tokenizer_split.mm $(LDFLAGS) -o $@
 
 clean:
 	rm -rf build/*
+
+.PHONY: test-queue test-sequences test-disk
+test-queue:
+	mkdir -p build
+	$(CXX) -isysroot "$(DS41_SDK_PATH)" -std=c++20 -Wall -Wextra -Werror -fno-exceptions -O1 -g -fsanitize=address,undefined tests/request_gate.cpp -o build/request-gate-test
+	./build/request-gate-test
+
+test-sequences:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc src/engine.mm src/tokenizer_split.mm tests/sequence_swap.mm $(LDFLAGS) -o build/sequence-test
+	./build/sequence-test
+
+test-disk:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc src/engine.mm src/tokenizer_split.mm tests/disk_restore.mm $(LDFLAGS) -o build/disk-test
+	./build/disk-test
+
+.PHONY: dual-verifier
+dual-verifier:
+	python3 -B tests/two_stream/generate.py
+	$(CXX) $(CXXFLAGS) $(OBJCXX) -Ibuild/dual -Isrc build/dual/engine.mm src/tokenizer_split.mm tests/two_stream/verify.mm $(LDFLAGS) -o build/dual/verify
+
+.PHONY: slice-verifier
+slice-verifier:
+	python3 -B tests/generate_slice.py
+	$(CXX) $(CXXFLAGS) -Wno-unused-function $(OBJCXX) -Isrc build/slice/engine.mm src/tokenizer_split.mm build/slice/driver.mm $(LDFLAGS) -o build/slice/verify

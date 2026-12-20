@@ -1,0 +1,88 @@
+#include "engine.hpp"
+#include <cassert>
+#include <cstdio>
+
+// Allocate the same five KV buffer types as production, with no weights.
+int main() {
+    @autoreleasepool {
+        ds41::DS41Engine e;
+        e.mtl.device = MTLCreateSystemDefaultDevice();
+        assert(e.mtl.device);
+        e.mtl.queue = [e.mtl.device newCommandQueue];
+        e.kv_caches.resize(40);
+        e.mtp_kv_caches.resize(3);
+        auto shared = [&](size_t n) {return [e.mtl.device newBufferWithLength:n options:MTLResourceStorageModeShared];};
+        auto priv = [&](size_t n) {return [e.mtl.device newBufferWithLength:n options:MTLResourceStorageModePrivate];};
+        e.b_active_map = shared(129280*4);
+        e.b_main_hidden = priv(15360*2*12);
+        e.b_mtp_main_x = priv(5120*2*12);
+        for (auto& v : e.kv_caches) v.win_kv=shared(256*512*2);
+        for (auto& v : e.mtp_kv_caches) v.win_kv=shared(256*512*2);
+        for (int i : {2,8,14,20}) {
+            auto& c = e.kv_caches[i];
+            size_t len = i == 20 ? 4096 : 2048;
+            c.comp_kv = priv(len * 512 * 2);
+            c.idx_k = priv(len * 128 * 2);
+            if (i != 20) {
+                c.comp_kv_st = shared(2048);
+                c.comp_sc_st = shared(2048);
+            }
+        }
+        auto scratch = shared(4096*512*2);
+        auto pass = [&](unsigned char v, bool write) {
+            auto check = [&](id<MTLBuffer> b) {
+                if (!b) return;
+                auto cb = [e.mtl.queue commandBuffer];
+                auto bl = [cb blitCommandEncoder];
+                if (write) [bl fillBuffer:b range:NSMakeRange(0,b.length) value:v];
+                else [bl copyFromBuffer:b sourceOffset:0 toBuffer:scratch destinationOffset:0 size:b.length];
+                [bl endEncoding];
+                [cb commit]; [cb waitUntilCompleted];
+                assert(cb.status == MTLCommandBufferStatusCompleted);
+                if (!write) {
+                    const auto* ptr = static_cast<const unsigned char*>(scratch.contents);
+                    for (size_t j=0; j<b.length; ++j) assert(ptr[j]==v);
+                }
+            };
+            for (auto* list : {&e.kv_caches, &e.mtp_kv_caches})
+                for (auto& c : *list)
+                    for (id<MTLBuffer> b : {c.win_kv,c.comp_kv_st,c.comp_sc_st,c.comp_kv,c.idx_k})
+                        check(b);
+            for (id<MTLBuffer> b : {e.b_active_map,e.b_main_hidden,e.b_mtp_main_x}) check(b);
+            if (write) {
+                e.live_tokens.assign(1027, v);
+                e.engram.seq_cache.assign(2049, v + 1);
+                e.kv_disk_last = 1000 * v;
+                e.active_count = v+5;
+                e.mtp_main_x_ready = (v==65);
+                e.discarded66 = v%3;
+                e.wrong107 = v+3;
+            } else {
+                assert(e.live_tokens == std::vector<int32_t>(1027, v));
+                assert(e.engram.seq_cache == std::vector<int32_t>(2049, v+1));
+                assert(e.kv_disk_last == 1000u * v);
+                assert(e.active_count==v+5u && e.mtp_main_x_ready==(v==65));
+                assert(e.discarded66==v%3u && e.wrong107==v+3);
+            }
+        };
+        auto original = e.kv_caches[8].comp_kv;
+        pass(65, true);
+        e.eng_prefetch_grp = dispatch_group_create();
+        e.eng_prefetch_M = 32;
+        e.eng_prefetch_start = 101;
+        assert(e.exchange_prefill_sequence());
+        assert(e.eng_prefetch_M == 0 && !e.eng_prefetch_grp);
+        assert(e.kv_caches[8].comp_kv != original);
+        assert(e.kv_caches[8].comp_kv.storageMode == MTLStorageModePrivate);
+        assert(e.mtp_kv_caches.size()==3 && e.kv_caches.size()==40);
+        assert(e.live_tokens.empty() && e.engram.seq_cache.empty() && !e.kv_disk_last);
+        assert(!e.active_count && !e.mtp_main_x_ready && e.wrong107==-1 && !e.discarded66);
+        pass(133, true);
+        for (int i=0; i<4; ++i) {
+            assert(e.exchange_prefill_sequence());
+            assert((e.kv_caches[8].comp_kv==original)==(i%2==0));
+            pass(i%2 ? 133 : 65, false);
+        }
+        std::puts("Two Metal sequences verified: KV, active map, pending hidden and projected MTP rows, rejection state, history and disk counters");
+    }
+}

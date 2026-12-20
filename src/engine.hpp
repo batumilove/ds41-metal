@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <memory>
 #include <mutex>
+#include <sys/stat.h>
 #include "sampling.hpp"
 
 namespace ds41 {
@@ -407,6 +408,7 @@ struct EngineConfig {
     uint64_t kv_cold_bytes = 0;          // 0 = no cap
     uint32_t kv_cold_after_s = 4u * 60u * 60u;
     uint64_t kv_cold_direct_bytes = 64ULL << 20;   // entries at least this large are written to the cold tier at once
+    bool yield_prefill = true;
     uint32_t max_chunk = 8192;
     std::vector<int32_t> shortlist_ids;
 };
@@ -474,6 +476,20 @@ struct DS41Engine {
 
     std::vector<LayerWeights> layers;
     std::vector<LayerKVCache> kv_caches;
+
+    // Optional second sequence, only between complete prefill chunks or
+    // committed verification steps. Weights and transient scratch stay shared.
+    struct SpareSequence {
+        std::vector<LayerKVCache> kv, mtp;
+        std::vector<int32_t> live, seq;
+        id<MTLBuffer> hidden = nil, mtp_x = nil, active_map = nil;
+        uint32_t active_count = 0, discarded = 0;
+        int32_t wrong = -1;
+        bool projected = false;
+        uint32_t disk_tokens = 0;
+        bool disabled = false;
+    } spare;
+    bool exchange_prefill_sequence();
 
     // Reusable scratchpads (zero runtime allocations!)
     id<MTLBuffer> b_tok_ids = nil;
@@ -548,6 +564,8 @@ struct DS41Engine {
         bool pinned = false;
     };
     std::vector<KvDiskEntry> kv_disk_index;
+    // Protected by kv_disk_mu. Coalesce spills before GPU staging or SSD I/O.
+    std::unordered_map<std::string, std::vector<int32_t>> kv_disk_pending;
     std::string kv_fingerprint;
     bool kv_disk_on = false;
     uint32_t kv_disk_last = 0;   // tokens restored from disk by the most recent prefix lookup
@@ -555,22 +573,24 @@ struct DS41Engine {
     std::mutex kv_disk_mu;
     std::mutex kv_disk_write_mu;
     std::atomic<int> kv_disk_inflight{0};
-    bool kv_disk_hit_cold = false;
-    std::string kv_disk_last_path;
-    bool kv_disk_load_bad = false;   // the last load failed because of the file, not for lack of memory
+    struct KvReadFailure {
+        enum Code { None, Missing, Invalid, Foreign, Replaced } code = None;
+        struct stat file {};
+    };
     void kv_disk_init();
     void kv_disk_scan_dir(const std::string& dir, bool cold);
     bool kv_disk_serialize(const KVSnapshot& snap, std::vector<uint8_t>& out) const;
     bool kv_disk_store(KVSnapshot& snap, bool wait);
-    bool kv_disk_load(size_t idx, KVSnapshot& snap);
-    int kv_disk_find(const std::vector<int32_t>& prompt_ids, uint32_t min_len);
+    bool kv_disk_load(const KvDiskEntry& match, KVSnapshot& snap, KvReadFailure& failure);
+    bool kv_disk_find(const std::vector<int32_t>& prompt_ids, uint32_t min_len,
+                      uint32_t max_len, bool need_mtp, KvDiskEntry& match);
     void kv_disk_enforce();
     void kv_disk_spill(KVSnapshot& snap);
     void kv_disk_flush_all(double budget_s);
     void kv_disk_wait_idle(double budget_s);
     void kv_disk_drain(double budget_s);
     void kv_disk_promote_async(const std::string& path);
-    void kv_disk_drop(const std::string& path, const char* why);
+    void kv_disk_drop(const KvDiskEntry& match, const KvReadFailure& failure);
 
     // Forward M tokens starting at start_pos.
     // If return_all_logits is true (M<=12), computes logits+argmax for all M tokens in b_logits/b_argmax.

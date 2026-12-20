@@ -24,15 +24,14 @@ headers='''#include "TOKENIZER_FILE"
 '''
 base=s[s.index('static std::string json_escape'):s.index('static bool send_all')]
 transport=s[s.index('static bool send_all'):s.index('// ============================================================================\n// Bare-Metal Generation Loop:')] if 'struct ClientConnection' in s else ''
-gates=s[s.index('        struct PriorityGate {'):s.index('        // Keep the 296')] if 'struct ClientConnection' in s else ''
-gates=gates.replace('} infer_gate;', '};')
+gates='#include "'+str((source.parent/'request_gate.hpp').resolve())+'"\n'
 gen=s[s.index('struct GenStats {'):s.index('static inline uint64_t hash3')]
 responses=s[s.index('static std::string build_responses_json('):s.index('int main(')]
-utf=s[s.index('static size_t utf8_complete_prefix_len'):s.index('static GenStats run_generate')]
+utf=s[s.index('static size_t utf8_complete_prefix_len'):s.index('#include "tool_draft.hpp"')]
 formatter=s[s.index('static std::string build_tool_calls_json'):s.index('// ============================================================================\n// Multimodal Image')]
 stream_init = s[s.index('    bool in_think = start_in_think;'):s.index('    std::vector<int32_t> gen_tokens;')]
-stream_finish = s[s.index('    // Flush only' if '    // Flush only' in s else '    // Flush trailing buffered reasoning/content'):s.index('    // Save end-of-generation snapshot')]
-emit_tokens=s[s.index('    std::vector<int32_t> gen_tokens;'):s.index('    auto td0 =')]
+stream_finish = s[s.index('    // Flush only' if '    // Flush only' in s else '    // Flush trailing buffered reasoning/content'):s.index('    if(hints && !st.cancelled && st.error_code.empty()')]
+emit_tokens='    std::vector<int32_t> gen_tokens;\n' + s[s.index('    auto detect_repetition_loop ='):s.index('    auto td0 =')]
 probe = r"""
 static std::string probe_stream(const std::string& input, size_t step, const std::string& stop, bool token_mode=false, int max_tokens=100000, bool reasoning=false, int cancel_after=-1) {
  GenStats st;
@@ -86,12 +85,12 @@ int main(int argc,char** argv) {
   if(n.cancelled() || !n.send("ok"))return 12;
   char buf[2];if(recv(fds[1],buf,2,0)!=2)return 13;
   close(fds[1]);if(n.send("closed") || !n.cancelled())return 14;close(fds[0]);
-  PriorityGate gate;if(!gate.lock(false))return 15;
+  ds41::RequestGate gate; ds41::RequestGate::Ticket a(false,false,false),b(true,true,false); if(!gate.acquire(a))return 15;
   std::atomic<bool> abort{false};bool acquired=true;
-  std::thread waiter([&](){acquired=gate.lock(true,[&](){return abort.load();});if(acquired)gate.unlock();});
+  std::thread waiter([&](){acquired=gate.acquire(b,[&](){return abort.load();});if(acquired)gate.release(b);});
   std::this_thread::sleep_for(std::chrono::milliseconds(20));abort=true;waiter.join();
-  if(acquired || gate.high_waiters!=0 || !gate.busy)return 16;
-  gate.unlock();if(!gate.try_lock())return 17;gate.unlock();
+  if(acquired || gate.status().queued || !gate.status().active)return 16;
+  gate.release(a);if(!gate.try_lock())return 17;gate.unlock();
   std::cout<<"{\"passed\":true}";return 0;
  }
  if(mode=="cancel-stream") {std::cout<<probe_stream(input,1,"",false,100000,false,argc>2?std::stoi(argv[2]):3);return 0;}

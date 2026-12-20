@@ -7,7 +7,7 @@ using namespace std::chrono_literals;
 struct Result {
     std::vector<int32_t> ids;
     std::string why, error;
-    unsigned pauses;
+    unsigned pauses, encoder_yields;
     int cached, mtp;
     bool cancelled;
     double pause_s, decode_pause_s;
@@ -17,20 +17,22 @@ int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc!=4) return 2;
         int count = std::atoi(argv[2]), seed = std::atoi(argv[3]);
-        if (count!=4 && !(count==40 && std::getenv("EXCLUSIVE_DUAL_TEST"))) return 2;
+        const bool inputs_only=std::string(argv[2])=="inputs-only";
+        if (inputs_only) count=40;
+        if (count!=4 && !(count==40 && (inputs_only || std::getenv("EXCLUSIVE_DUAL_TEST")))) return 2;
         ds41::EngineConfig cfg;
         cfg.model_dir=argv[1];
         cfg.engram_bin=cfg.model_dir+"/engram_tables.bin";
         cfg.num_layers=count;
         cfg.load_vision=false;
-        cfg.max_seq_len=4096;
-        cfg.max_chunk=256;
+        cfg.max_seq_len=count==40 ? 16384 : 4096;
+        cfg.max_chunk=count==40 ? 8192 : 256;
         cfg.ced_prefill=count==40;
         ds41::BPETokenizer tok;
         if (!tok.init(cfg.model_dir+"/tokenizer.bin")) return 3;
         // SHORTLIST
         ds41::DS41Engine eng;
-        if (!eng.init(cfg) || !eng.has_mtp || eng.kv_disk_on) return 4;
+        if (!inputs_only && (!eng.init(cfg) || !eng.has_mtp || eng.kv_disk_on)) return 4;
         std::mt19937 rng(seed);
         std::array<std::vector<int32_t>,2> prompts;
         auto sample = [&](int lane, int mode, Gate& gate, bool first, bool cancel) -> Result {
@@ -55,25 +57,49 @@ int main(int argc, char** argv) {
                     true,true,false,{},nullptr,nullptr,[&]{return cancel && observed.size()>=8;},&req,&guard);
                 guard.result=r.cancelled ? Gate::Result::Cancelled :
                     (r.error_code.empty()?Gate::Result::Done:Gate::Result::Error);
-                return Result{observed,r.finish_reason,r.error_code,guard.ticket.pauses,
+                return Result{observed,r.finish_reason,r.error_code,guard.ticket.pauses,r.encoder_yields,
                     r.cached_tokens,r.mtp_cycles,r.cancelled,r.pause_s,r.decode_pause_s};
             }
         };
         int tokens=0, drafts=0;
-        unsigned switches=0;
+        unsigned switches=0, encoder_yields=0;
         for (int mode=0;mode<5;++mode) {
             for (int j=0;j<2;++j) {
                 auto& p=prompts[j];
+                if (count==40) {
+                    // Main prompt minus the final token and the 128-token
+                    // suffix snapshot gives 8,320 or exactly 4,096 rows.
+                    // Exercise the real layer-8 cut and async next chunk.
+                    const size_t n=mode==0 ? (j?4225:8449) : (j?147:607);
+                    std::string label=j?"Canal":"Orchard";
+                    std::string data;
+                    for (size_t k=0;k<n/5;++k)
+                        data+=label+" "+std::to_string(k)+": reading "+std::to_string(rng()%98)+" units.\n";
+                    auto header=tok.encode(data);
+                    p=tok.encode_chat({{"user","\nFor the readings above, write a field technician's "
+                        "handbook on quality control. Include a numbered list of fifteen detailed steps."}},false);
+                    assert(p.size()<n && p[0]==tok.bos_id && p[1]==tok.user_id && p.back()==tok.think_end_id);
+                    assert(header.size()>=n-p.size());
+                    p.insert(p.begin()+2,header.begin(),header.begin()+(n-p.size()));
+                    assert(p.size()==n);
+                    continue;
+                }
                 p.resize(j?147:607);
                 for (auto& i:p) i=320+(rng()%31000);
                 p[0]=tok.bos_id;
                 p[1]=tok.user_id;
                 p.back()=tok.assistant_id;
             }
+            if (inputs_only) {
+                std::printf("PROMPTS mode=%d rows=%zu,%zu\n",mode,prompts[0].size(),prompts[1].size());
+                continue;
+            }
             eng.kv_snapshots.clear();
             Gate solo;
             std::array<Result,2> ref,trial;
+            eng.cfg.yield_prefill=false;
             for (int j=0;j<2;++j) ref[j]=sample(j,mode,solo,false,false);
+            eng.cfg.yield_prefill=true;
             // Start from an empty LRU for both paths. A second pass also
             // exercises the exact-prefix predictor and MTP window restore.
             eng.kv_snapshots.clear();
@@ -88,7 +114,8 @@ int main(int argc, char** argv) {
             t.join();
             for (int j=0;j<2;++j) {
                 const auto& a=ref[j]; const auto& b=trial[j];
-                assert(a.cached==0 && b.cached==0 && !a.cancelled);
+                assert(a.cached==0 && b.cached==0 && !a.cancelled && !a.encoder_yields);
+                if (count==40) assert(a.error.empty() && b.error.empty());
                 if (mode==4 && j) {
                     assert(b.cancelled && b.ids.size()>=8 && b.ids.size()<=a.ids.size() &&
                            std::equal(b.ids.begin(),b.ids.end(),a.ids.begin()));
@@ -99,9 +126,13 @@ int main(int argc, char** argv) {
                     return 5;
                 }
                 assert(a.ids.size()>=8 && b.pauses>0 && b.pause_s>0);
+                assert(b.encoder_yields<=b.pauses);
+                encoder_yields+=b.encoder_yields;
                 tokens+=b.ids.size();
                 drafts+=b.mtp;
             }
+            if (count==4 || mode==0) assert(trial[0].encoder_yields && trial[1].encoder_yields);
+            else assert(!trial[0].encoder_yields && !trial[1].encoder_yields);
             auto status=gate.status();
             assert(!status.active && !status.queued && !status.paused && status.handoffs>=4);
             switches+=status.handoffs;
@@ -122,7 +153,10 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        if (inputs_only) return 0;
         assert(drafts>0);
-        std::printf("VERIFIED slice layers=%d seed=%d tokens=%d mtp_steps=%d handoffs=%u\n",count,seed,tokens,drafts,switches);
+        assert(encoder_yields>=(count==4 ? 10u : 2u));
+        std::printf("VERIFIED slice layers=%d seed=%d tokens=%d mtp_steps=%d handoffs=%u encoder_yields=%u\n",
+                    count,seed,tokens,drafts,switches,encoder_yields);
     }
 }

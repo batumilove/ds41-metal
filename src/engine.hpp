@@ -4,6 +4,7 @@
 #include "vision.hpp"
 #include "safetensors.hpp"
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -477,18 +478,21 @@ struct DS41Engine {
     std::vector<LayerWeights> layers;
     std::vector<LayerKVCache> kv_caches;
 
-    // Optional second sequence, only between complete prefill chunks or
-    // committed verification steps. Weights and transient scratch stay shared.
+    // Optional second sequence. A long text prefill can also yield just
+    // before layer 8, which supplies a new compressed KV and sparse index.
     struct SpareSequence {
         std::vector<LayerKVCache> kv, mtp;
         std::vector<int32_t> live, seq;
         id<MTLBuffer> hidden = nil, mtp_x = nil, active_map = nil;
+        id<MTLBuffer> residual = nil, mixing = nil, norm = nil, inverse = nil, engram14 = nil;
+        bool encoder_disabled = false;
         uint32_t active_count = 0, discarded = 0;
         int32_t wrong = -1;
         bool projected = false;
         uint32_t disk_tokens = 0;
         bool disabled = false;
     } spare;
+    bool reserve_encoder_checkpoint();
     bool exchange_prefill_sequence();
 
     // Reusable scratchpads (zero runtime allocations!)
@@ -606,7 +610,8 @@ struct DS41Engine {
                     double* gpu_ms_out = nullptr, bool greedy_only = false, int ced_mode = -1,
                     const std::vector<EncodedImageSpan>* image_spans = nullptr,
                     uint32_t prefetch_start = 0, uint32_t prefetch_M = 0,
-                    uint32_t trunk_len = 0, uint32_t leaf_depth = 1);
+                    uint32_t trunk_len = 0, uint32_t leaf_depth = 1,
+                    const std::function<bool()>& encoder_checkpoint = {});
 
     // Run 3-layer DSpark MTP draft from last accepted token + main_hidden slot -> outputs B_draft token IDs (+ optional top-2 alt0/alt1 for V15 tree speculation).
     void flush_mtp(uint32_t count, uint32_t start);

@@ -84,6 +84,31 @@ static void alternating(bool owner_done) {
     assert(!st.queued && !st.paused && !st.active);
 }
 
+static void first_turn() {
+    Gate gate;
+    Ticket a(true,true,true);
+    assert(gate.acquire(a));
+    int active=1,spare=2;
+    auto exchange=[&]{ std::swap(active,spare); return true; };
+    std::thread guest([&] {
+        Ticket b(true,true,true);
+        assert(gate.acquire(b) && b.paired && active==2);
+        b.slice=Gate::Clock::now()-3s;
+        assert(!gate.due(b) && !gate.yield_if_due(b,exchange));
+        b.slice=Gate::Clock::now()-5s;
+        assert(gate.yield_if_due(b,exchange) && active==2 && !b.paired);
+        gate.release(b);
+    });
+    queued(gate,1);
+    a.slice=Gate::Clock::now();
+    assert(!gate.due(a) && !gate.yield_if_due(a,exchange));
+    a.slice=Gate::Clock::now()-3s;
+    assert(gate.yield_if_due(a,exchange) && active==1 && a.paired);
+    gate.release(a);
+    guest.join();
+    assert(gate.status().finished==2 && gate.status().handoffs==2);
+}
+
 static void pressure() {
     Gate gate(12s,30ms,4s,.010,.005);
     Ticket a(false,false,true);
@@ -108,6 +133,13 @@ static void pressure() {
 }
 
 int main() {
+    {
+        Gate normal, fast(12s,120s,1500ms);
+        Ticket t(false,true,false);
+        assert(normal.budget(t)==2s && fast.budget(t)==1500ms);
+        t.paired=true;
+        assert(normal.budget(t)==4s && fast.budget(t)==1500ms);
+    }
     using ds41::fleet_admission;
     assert(fleet_admission("POST /v1/responses HTTP/1.1\r\nX-DS41-Admission:  FLEET\t\r\nOther: text"));
     assert(!fleet_admission("POST / HTTP/1.1\r\nOther: X-DS41-Admission: fleet"));
@@ -117,6 +149,7 @@ int main() {
     order(0ms, false);
     alternating(true);
     alternating(false);
+    first_turn();
     pressure();
     for (int n=0; n<80; ++n) {
         Gate gate;

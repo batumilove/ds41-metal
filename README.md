@@ -15,8 +15,12 @@ finishes, including a tool call. The client runs the tool. Its follow-up
 enters as another request and can reuse an exact cached prefix. No slot is
 reserved between calls. The deployed reference serializes whole requests.
 
-The candidate can alternate two text requests at safe boundaries after
-four seconds of active work. A long prefill chunk can run past the interval.
+The candidate can give a second text request its first turn after two
+seconds of active work. With two requests running, each takes a turn of
+roughly four seconds. Handoffs occur only at a safe boundary, so a turn
+can run longer. Text prompt chunks with at least 4,096 rows have an
+extra boundary before layer 8. The request log records these switches in
+`encoder_yields`, a subset of `yields`.
 The first request keeps its state during the pause. A text Chat Completions
 request can join an ongoing text request. A Responses request may yield to
 such a chat but cannot join as the second request. Images run alone.

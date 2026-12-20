@@ -798,6 +798,7 @@ struct GenStats {
     int copy_accepted = 0;
     int m1_steps = 0;
     double pause_s = 0.0;
+    unsigned encoder_yields = 0;
     double decode_pause_s = 0.0;
     double first_sample_s = 0.0;
     double prefill_s = 0.0;
@@ -1394,9 +1395,9 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     if (main_end > pos + eng.cfg.max_chunk) {
         eng.prepare_prompt_engram(prompt_ids.data() + pos, main_end - pos, pos);
     }
-    // Preserve the original chunk and verification plans. A slice ends only
-    // before another complete forward, never partway through a tree, rollback,
-    // proposal, sampler call or snapshot update.
+    // Preserve the original chunk and verification plans. Inside large
+    // text prefills there is one extra safe turn before the next KV source.
+    // Never interrupt a verification tree, rollback, sampler or snapshot.
     auto offer_turn = [&]() {
         if (owner && !has_images && eng.cfg.yield_prefill &&
             owner->gate.yield_if_due(owner->ticket, [&]{ return eng.exchange_prefill_sequence(); })) {
@@ -1406,6 +1407,16 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
         }
         return false;
     };
+    std::function<bool()> encoder_checkpoint;
+    if (owner && !has_images && eng.cfg.yield_prefill) {
+        encoder_checkpoint = [&]() {
+            if (!owner->gate.due(owner->ticket) || !eng.reserve_encoder_checkpoint())
+                return false;
+            if (!offer_turn()) return false;
+            ++st.encoder_yields;
+            return true;
+        };
+    }
     for (size_t si = 0; si < segs.size(); ++si) {
         if (stopped()) return st;
         const auto& seg = segs[si];
@@ -1454,7 +1465,12 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
             bool seed_mtp = !encoder_only && use_mtp && eng.has_mtp &&
                 (seg_ced ? is_last_in_seg : (pos + chunk + 128u >= seg_end));
             next_tok = eng.forward(prompt_ids.data() + pos, chunk, pos, false, seed_mtp, nullptr, false, ced_mode,
-                                   has_images ? image_spans : nullptr, next_start, next_chunk);
+                                   has_images ? image_spans : nullptr, next_start, next_chunk, 0, 1,
+                                   encoder_checkpoint);
+            if (next_tok<0) {
+                mark_generation_error(st,"encoder_checkpoint_failed");
+                return st;
+            }
             if (stopped()) return st;
             if (encoder_only) mtp_kv_valid=false;
             else if (seed_mtp) mtp_kv_valid = true;
@@ -3397,12 +3413,12 @@ int main(int argc, char** argv) {
                         std::string tc_names;
                         for (size_t ti = 0; ti < st.tool_calls.size(); ++ti) { if (ti) tc_names += ","; tc_names += st.tool_calls[ti].name; }
                         if (!client.write_failed) lk.result = ds41::RequestGate::Result::Done;
-                        std::printf("[req] api=chat stream=1 id=%s prompt=%d cached=%d disk=%d imgs=%zu gen=%d finish=%s tools=%zu(%s) decl=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d) utc_ms=%lld paused=%.6fs yields=%u slot=%.6fs decode_paused=%.6fs first_sample=%.6fs\n",
+                        std::printf("[req] api=chat stream=1 id=%s prompt=%d cached=%d disk=%d imgs=%zu gen=%d finish=%s tools=%zu(%s) decl=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d) utc_ms=%lld paused=%.6fs yields=%u slot=%.6fs decode_paused=%.6fs first_sample=%.6fs encoder_yields=%u\n",
                                     req_id.c_str(), st.prompt_tokens, st.cached_tokens, eng.kv_disk_last, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(), tc_names.c_str(), creq.tool_names.size(),
                                     wait_s, tok_s, st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
                                     st.mtp_cycles, st.copy_cycles, st.m1_steps,
                                     (long long)ds41::RequestGate::epoch_ms(), st.pause_s, lk.ticket.pauses,
-                                    lk.ticket.active_seconds(), st.decode_pause_s, st.first_sample_s);
+                                    lk.ticket.active_seconds(), st.decode_pause_s, st.first_sample_s, st.encoder_yields);
                         std::fflush(stdout);
                     } else {
                         auto st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs, nullptr, &image_spans, cancelled, &creq, &lk);
@@ -3437,12 +3453,12 @@ int main(int argc, char** argv) {
                         std::string resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(j.size()) + "\r\n\r\n" + j;
                         client.send( resp);
                         if (!client.write_failed) lk.result = ds41::RequestGate::Result::Done;
-                        std::printf("[req] api=chat stream=0 prompt=%d cached=%d disk=%d imgs=%zu gen=%d finish=%s tools=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d) utc_ms=%lld paused=%.6fs yields=%u slot=%.6fs decode_paused=%.6fs first_sample=%.6fs\n",
+                        std::printf("[req] api=chat stream=0 prompt=%d cached=%d disk=%d imgs=%zu gen=%d finish=%s tools=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d) utc_ms=%lld paused=%.6fs yields=%u slot=%.6fs decode_paused=%.6fs first_sample=%.6fs encoder_yields=%u\n",
                                     st.prompt_tokens, st.cached_tokens, eng.kv_disk_last, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
                                     wait_s, tok_s, st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
                                     st.mtp_cycles, st.copy_cycles, st.m1_steps,
                                     (long long)ds41::RequestGate::epoch_ms(), st.pause_s, lk.ticket.pauses,
-                                    lk.ticket.active_seconds(), st.decode_pause_s, st.first_sample_s);
+                                    lk.ticket.active_seconds(), st.decode_pause_s, st.first_sample_s, st.encoder_yields);
                         std::fflush(stdout);
                     }
                     ::close(cfd);
@@ -3571,12 +3587,12 @@ int main(int argc, char** argv) {
                     resp_store.push_back(StoredResponseState{resp_id, std::move(creq.messages), std::move(creq.image_urls)});
 
                     if (!client.write_failed) lk.result = ds41::RequestGate::Result::Done;
-                    std::printf("[req] api=responses stream=%d prompt=%d cached=%d disk=%d imgs=%zu gen=%d finish=%s tools=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d) utc_ms=%lld paused=%.6fs yields=%u slot=%.6fs decode_paused=%.6fs first_sample=%.6fs\n",
+                    std::printf("[req] api=responses stream=%d prompt=%d cached=%d disk=%d imgs=%zu gen=%d finish=%s tools=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d) utc_ms=%lld paused=%.6fs yields=%u slot=%.6fs decode_paused=%.6fs first_sample=%.6fs encoder_yields=%u\n",
                                 int(creq.stream), st.prompt_tokens, st.cached_tokens, eng.kv_disk_last, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(), wait_s, tok_s,
                                 st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
                                 st.mtp_cycles, st.copy_cycles, st.m1_steps,
                                 (long long)ds41::RequestGate::epoch_ms(), st.pause_s, lk.ticket.pauses,
-                                    lk.ticket.active_seconds(), st.decode_pause_s, st.first_sample_s);
+                                    lk.ticket.active_seconds(), st.decode_pause_s, st.first_sample_s, st.encoder_yields);
                     std::fflush(stdout);
                     ::close(cfd);
                     return;

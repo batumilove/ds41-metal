@@ -35,7 +35,7 @@ needle='''            } else if (i == 14 && overlap_l14) {
                 [enc endEncoding];
                 [cb commit];
                 cb = [mtl.queue commandBuffer];
-                [cb encodeWaitForEvent:eng_event[1] value:l14_ev];'''
+                [cb encodeWaitForEvent:chunk_event14 value:l14_ev];'''
 s=once(s,needle,'''            } else if (layers[i].layer_id == 14 && overlap_l14) {
                 [enc endEncoding];
                 if (test_partition) {
@@ -79,6 +79,6 @@ s=once(s,needle,'''            } else if (layers[i].layer_id == 14 && overlap_l1
                     [cb commit];
                     cb = [mtl.queue commandBuffer];
                 }
-                [cb encodeWaitForEvent:eng_event[1] value:l14_ev];''')
+                [cb encodeWaitForEvent:chunk_event14 value:l14_ev];''')
 (out/'engine.hpp').write_text(h)
 (out/'engine.mm').write_text(s)

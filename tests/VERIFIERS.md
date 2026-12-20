@@ -38,6 +38,7 @@ build/prefill/verify "$WEIGHTS" 4 2 259763 >"$trial/prefill.log" 2>&1
 python3 -B tests/prefill/summarize.py "$trial/prefill.log"
 build/slice/verify "$WEIGHTS" 4 791213 >"$trial/slice.log" 2>&1
 tail -1 "$trial/slice.log"
+build/slice/verify "$WEIGHTS" inputs-only 791213
 build/dual/verify "$WEIGHTS" 4 1 968215 0 >"$trial/dual.log" 2>&1
 python3 -B tests/two_stream/summarize.py "$trial/dual.log"
 build/duplex/verify "$WEIGHTS" 4 12 981147 >"$trial/duplex.log" 2>&1
@@ -79,6 +80,14 @@ only the framed prefix. It compares all 128 final tail rows, next-token
 logits and three ordered follow-ups for prefixes of 511 and 1,024 rows.
 The final 257-token chunk uses CED. This probe excludes vision, draft
 generation, arbitrary final chunk sizes and remote execution.
+
+The slice driver's `inputs-only` mode validates the ten synthetic prompts
+using only the tokenizer. The first full-model pair contains 8,449 and
+4,225 tokens, exercising the 8,192-row chunk and the 4,096-row threshold
+before layer 8. Short pairs stay below the threshold. Every comparison
+starts with an empty prefix cache and uses a serial reference with
+switching disabled. A second pass checks warm continuations. The
+four-layer test moves the checkpoint to layer 2 and 128 rows.
 
 The four-layer draft tests relocate inputs to the available residuals.
 Only the 40-layer runs use the production layer positions. The dual and

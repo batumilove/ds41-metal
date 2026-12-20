@@ -15,7 +15,8 @@
 namespace ds41 {
 
 // The gate is the sole owner of the physical engine. At most two requests
-// can hold sequence buffers. They may alternate only at completed forwards.
+// can hold sequence buffers. They may alternate only after complete GPU
+// work at an encoder checkpoint or between complete generation steps.
 class RequestGate {
 public:
     using Clock = std::chrono::steady_clock;
@@ -201,6 +202,15 @@ public:
         auto* p = next(now);
         return p && p->guest_eligible;
     }
+    // Give a newly waiting client its first turn sooner. Once both
+    // clients have started, keep the full slice to limit switch overhead.
+    Duration budget(const Ticket& t) const {
+        return t.paired ? quantum : std::min(quantum,Duration(std::chrono::seconds(2)));
+    }
+    bool due(const Ticket& t) {
+        if (!t.paired && !eligible_waiting.load(std::memory_order_relaxed)) return false;
+        return Clock::now()-t.slice >= budget(t) && can_offer(t);
+    }
     bool offer(Ticket& t) {
         std::unique_lock<std::mutex> lk(mu);
         auto begin = Clock::now();
@@ -229,8 +239,7 @@ public:
     // Keep Metal allocation, command completion and swaps outside the mutex.
     template<class Exchange>
     bool yield_if_due(Ticket& t, Exchange exchange) {
-        if (!t.paired && !eligible_waiting.load(std::memory_order_relaxed)) return false;
-        if (Clock::now()-t.slice < quantum || !can_offer(t)) return false;
+        if (!due(t)) return false;
         const bool initial = !t.paired;
         if (initial && !exchange()) return false;
         const bool yielded = offer(t);

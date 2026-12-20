@@ -16,6 +16,17 @@ int main() {
         e.b_active_map = shared(129280*4);
         e.b_main_hidden = priv(15360*2*12);
         e.b_mtp_main_x = priv(5120*2*12);
+        e.b_h=priv(256*4*5120*2);
+        e.b_pre=priv(256*4*4);
+        e.b_x=priv(256*5120*2);
+        e.b_inv_rms=priv(256*4);
+        e.b_eng_in[1]=shared(256*6144*2);
+        e.b_eng_next[1]=shared(256*6144*2);
+        assert(e.reserve_encoder_checkpoint());
+        auto spare=e.spare.residual;
+        assert(e.reserve_encoder_checkpoint() && e.spare.residual==spare);
+        assert(e.spare.engram14.storageMode==MTLStorageModeShared);
+        assert(e.spare.norm.storageMode==MTLStorageModePrivate);
         for (auto& v : e.kv_caches) v.win_kv=shared(256*512*2);
         for (auto& v : e.mtp_kv_caches) v.win_kv=shared(256*512*2);
         for (int i : {2,8,14,20}) {
@@ -28,10 +39,11 @@ int main() {
                 c.comp_sc_st = shared(2048);
             }
         }
-        auto scratch = shared(4096*512*2);
+        auto scratch = shared(e.b_h.length);
         auto pass = [&](unsigned char v, bool write) {
             auto check = [&](id<MTLBuffer> b) {
                 if (!b) return;
+                assert(scratch.length>=b.length);
                 auto cb = [e.mtl.queue commandBuffer];
                 auto bl = [cb blitCommandEncoder];
                 if (write) [bl fillBuffer:b range:NSMakeRange(0,b.length) value:v];
@@ -49,6 +61,7 @@ int main() {
                     for (id<MTLBuffer> b : {c.win_kv,c.comp_kv_st,c.comp_sc_st,c.comp_kv,c.idx_k})
                         check(b);
             for (id<MTLBuffer> b : {e.b_active_map,e.b_main_hidden,e.b_mtp_main_x}) check(b);
+            for (id<MTLBuffer> b : {e.b_h,e.b_pre,e.b_x,e.b_inv_rms,e.b_eng_in[1]}) check(b);
             if (write) {
                 e.live_tokens.assign(1027, v);
                 e.engram.seq_cache.assign(2049, v + 1);
@@ -77,12 +90,16 @@ int main() {
         assert(e.mtp_kv_caches.size()==3 && e.kv_caches.size()==40);
         assert(e.live_tokens.empty() && e.engram.seq_cache.empty() && !e.kv_disk_last);
         assert(!e.active_count && !e.mtp_main_x_ready && e.wrong107==-1 && !e.discarded66);
+        assert(e.b_h==spare);
+        // A prefetch hit by the guest rotates the workspace while the
+        // original layer-14 input must stay intact.
+        std::swap(e.b_eng_in[1],e.b_eng_next[1]);
         pass(133, true);
         for (int i=0; i<4; ++i) {
             assert(e.exchange_prefill_sequence());
             assert((e.kv_caches[8].comp_kv==original)==(i%2==0));
             pass(i%2 ? 133 : 65, false);
         }
-        std::puts("Two Metal sequences verified: KV, active map, pending hidden and projected MTP rows, rejection state, history and disk counters");
+        std::puts("Two Metal sequences verified including residuals, normalization, rotated Engram input, KV, MTP and history");
     }
 }

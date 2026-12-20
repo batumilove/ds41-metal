@@ -21,6 +21,10 @@ def once(s, before, after):
 
 
 for before, after in [
+    # Relocate only for the four-layer probe. The full-model probe keeps
+    # the actual 4,096-row threshold and layer 8.
+    ('i == 8 && M >= 4096u && encoder_checkpoint',
+     '((cfg.num_layers==4 && i==2 && M>=128u) || (cfg.num_layers==40 && i==8 && M>=4096u)) && encoder_checkpoint'),
     ('cfg.num_layers == 40 || cfg.num_layers == 0','cfg.num_layers == 40 || cfg.num_layers == 4'),
     ('i == 37 || i == 38 || i == 39','i >= cfg.num_layers-3'),
     ('uint32_t slot = uint32_t(i - 37);','uint32_t slot = uint32_t(i - (cfg.num_layers-3));'),

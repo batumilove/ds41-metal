@@ -5061,6 +5061,31 @@ void DS41Engine::prepare_prompt_engram(const int32_t* token_ids, uint32_t count,
     if (count > 0) engram.update_tokens(token_ids, count, start_pos);
 }
 
+bool DS41Engine::reserve_encoder_checkpoint() {
+    // Reserve just the data consumed beyond the cut. Allocations remain
+    // optional even when the ordinary second sequence already exists.
+    if (spare.disabled || spare.encoder_disabled) return false;
+    if (spare.residual) return true;
+    auto like = [&](id<MTLBuffer> src) -> id<MTLBuffer> {
+        if (!src) return nil;
+        auto opts = src.storageMode == MTLStorageModeShared
+            ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
+        return [mtl.device newBufferWithLength:src.length options:opts];
+    };
+    auto h=like(b_h), pre=like(b_pre), x=like(b_x), inv=like(b_inv_rms), eng=like(b_eng_in[1]);
+    if (!h || !pre || !x || !inv || !eng) {
+        spare.encoder_disabled=true;
+        std::fprintf(stderr,"[queue] no encoder workspace, yielding between chunks only\n");
+        return false;
+    }
+    spare.residual=h;
+    spare.mixing=pre;
+    spare.norm=x;
+    spare.inverse=inv;
+    spare.engram14=eng;
+    return true;
+}
+
 bool DS41Engine::exchange_prefill_sequence() {
     if (spare.disabled) return false;
     if (spare.kv.empty()) {
@@ -5112,6 +5137,13 @@ bool DS41Engine::exchange_prefill_sequence() {
     std::swap(b_main_hidden, spare.hidden);
     std::swap(b_mtp_main_x, spare.mtp_x);
     std::swap(b_active_map, spare.active_map);
+    if (spare.residual) {
+        std::swap(b_h, spare.residual);
+        std::swap(b_pre, spare.mixing);
+        std::swap(b_x, spare.norm);
+        std::swap(b_inv_rms, spare.inverse);
+        std::swap(b_eng_in[1], spare.engram14);
+    }
     std::swap(active_count, spare.active_count);
     std::swap(mtp_main_x_ready, spare.projected);
     std::swap(discarded66, spare.discarded);
@@ -5842,7 +5874,8 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                             bool return_all_logits, bool seed_mtp_kv, double* gpu_ms_out, bool greedy_only, int ced_mode,
                             const std::vector<EncodedImageSpan>* image_spans,
                             uint32_t prefetch_start, uint32_t prefetch_M,
-                            uint32_t trunk_len, uint32_t leaf_depth) {
+                            uint32_t trunk_len, uint32_t leaf_depth,
+                            const std::function<bool()>& encoder_checkpoint) {
     @autoreleasepool {
         auto t0 = std::chrono::steady_clock::now();
         // All target verification and one-token decode passes must use
@@ -6030,7 +6063,29 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
 
         bool ready318=false;
         bool ced_encoder_only = false;
+        // A guest may rotate the double-buffered Engram events. Keep the
+        // original event for this chunk, even across a scheduler handoff.
+        id<MTLSharedEvent> chunk_event14 = eng_event[1];
         for (int i = 0; i < cfg.num_layers; ++i) {
+            if (i == 8 && M >= 4096u && encoder_checkpoint && !is_tree &&
+                !has_img_in_chunk && !return_all_logits && !mtl.ordered &&
+                layers[i].is_kv_source && layers[i].is_index_source &&
+                cur_h==b_h && cur_pre==b_pre && cur_M==M && cur_start_pos==start_pos) {
+                // End at the original reduction boundary. The next layer
+                // rebuilds both shared key sources. Only the residual, mix,
+                // normalization and layer-14 Engram input must survive here.
+                [enc endEncoding];
+                [cb commit]; [cb waitUntilCompleted];
+                if (eng_grp) dispatch_group_wait(eng_grp, DISPATCH_TIME_FOREVER);
+                if (cb.status!=MTLCommandBufferStatusCompleted) {
+                    wait_engram_prefetch();
+                    return -1;
+                }
+                if (encoder_checkpoint() && (cur_h!=b_h || cur_pre!=b_pre || mtl.ordered))
+                    std::abort();
+                cb = [mtl.queue commandBuffer];
+                enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            }
             // Split CB before Layer 1 (wait L1 Engram) and Layer 14 (wait L14 Engram)!
             if (i == 1 && overlap_l1) {
                 [enc endEncoding];
@@ -6042,7 +6097,7 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                 [enc endEncoding];
                 [cb commit];
                 cb = [mtl.queue commandBuffer];
-                [cb encodeWaitForEvent:eng_event[1] value:l14_ev];
+                [cb encodeWaitForEvent:chunk_event14 value:l14_ev];
                 enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             }
             const auto& L = layers[i];

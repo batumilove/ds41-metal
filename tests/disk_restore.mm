@@ -59,6 +59,19 @@ int main(int argc, char** argv) {
                 c.comp_sc_st = buf(2048);
             }
         }
+        // Only single-link staging files belong to startup cleanup.
+        for (auto name : {"other.tmp", "old.kv.tmp", "stage.kv.aB09cD.tmp"}) {
+            int fd = ::open((root/name).c_str(), O_CREAT|O_EXCL|O_WRONLY, 0600);
+            assert(fd >= 0 && ::close(fd) == 0);
+        }
+        fs::create_symlink(root/"other.tmp", root/"link.kv.tmp");
+        fs::create_hard_link(root/"other.tmp", root/"hard.kv.tmp");
+        e.cfg.model_dir = root.string();
+        e.kv_disk_init();
+        assert(!fs::exists(root/"old.kv.tmp") && !fs::exists(root/"stage.kv.aB09cD.tmp"));
+        assert(fs::is_symlink(root/"link.kv.tmp") && fs::hard_link_count(root/"other.tmp")==2);
+        assert(fs::remove(root/"hard.kv.tmp") && fs::remove(root/"link.kv.tmp"));
+        e.kv_fingerprint.assign(64, 'a');
         auto save = [&](int n, int token, bool mtp = true) {
             e.save_kv_snapshot(std::vector<int32_t>(n, token), n, mtp);
             Snapshot s = std::move(e.kv_snapshots.back());
@@ -127,14 +140,20 @@ int main(int argc, char** argv) {
         fs::rename(target.disk_path, valid);
         fs::copy_file(other.disk_path, target.disk_path);
         assert(!e.kv_disk_load(selected, loaded, err) && err.code == Failure::Replaced);
-        // The damaged file we read was replaced before cleanup. Keep the new one.
+        // A truncated replacement is still foreign to the selected inode.
         fs::resize_file(target.disk_path, selected.bytes-1);
-        assert(!e.kv_disk_load(selected, loaded, err) && err.code == Failure::Invalid);
+        assert(!e.kv_disk_load(selected, loaded, err) && err.code == Failure::Replaced);
+        // The replacement was swapped back before cleanup. Keep the original.
         fs::rename(valid, target.disk_path);
         e.kv_disk_drop(selected, err);
         assert(find(1, 327, true) && e.kv_disk_load(selected, loaded, err));
+        const auto prior=loaded.comp_kv[0];
+        fs::create_hard_link(target.disk_path, root/"double.kv");
+        assert(!e.kv_disk_load(selected, loaded, err) && err.code == Failure::Replaced);
+        assert(fs::remove(root/"double.kv"));
         flip(target.disk_path, 248+4);
         assert(!e.kv_disk_load(selected, loaded, err) && err.code == Failure::Invalid);
+        assert(loaded.tokens==target.tokens && loaded.comp_kv[0]==prior && !e.kv_disk_last);
         e.kv_disk_drop(selected, err);
         assert(!fs::exists(target.disk_path) && !find(1, 327, true));
         assert(e.kv_disk_index.size()==1 && fs::exists(other.disk_path));
@@ -172,8 +191,10 @@ int main(int argc, char** argv) {
         assert(fs::exists(dup.disk_path) && fs::file_size(collision)==fs::file_size(longer.disk_path));
         assert(!e.kv_disk_index.front().moving && !e.kv_disk_index.front().cold);
         fs::remove(collision);
+        auto modified=fs::last_write_time(dup.disk_path);
         e.kv_disk_enforce();
         assert(e.kv_disk_index.front().cold && !fs::exists(dup.disk_path) && fs::exists(collision));
+        assert(fs::last_write_time(collision)==modified);
         e.kv_disk_index.clear();
         e.kv_disk_scan_dir(root.string(), false);
         assert(fs::exists(longer.disk_path) && e.kv_disk_index.empty());
@@ -182,7 +203,38 @@ int main(int argc, char** argv) {
         e.cfg.kv_warm_bytes = 128u << 20;
         e.kv_disk_enforce();
         assert(!e.kv_disk_index.front().cold && fs::exists(dup.disk_path));
+        assert(fs::last_write_time(dup.disk_path)==modified);
         assert(e.kv_disk_load(e.kv_disk_index.front(), loaded, err) && loaded.tokens==dup.tokens);
+        // A replacement at the source must never be migrated under the old key.
+        const auto source=fs::path(dup.disk_path);
+        fs::rename(source, valid);
+        fs::copy_file(valid, source);
+        assert(fs::file_size(source)==fs::file_size(valid));
+        e.cfg.kv_warm_bytes=1;
+        e.kv_disk_enforce();
+        assert(e.kv_disk_index.empty() && fs::exists(source) && fs::is_empty(cold));
+        // Cap eviction likewise rejects same-inode changes of logical key.
+        e.cfg.kv_cold_dir.clear();
+        for(off_t at:{off_t(136),off_t(248+4)}) {
+            e.kv_disk_scan_dir(root.string(), false);
+            assert(e.kv_disk_index.size()==1 && e.kv_disk_index.front().path==source);
+            flip(source.string(),at);
+            e.kv_disk_enforce();
+            assert(e.kv_disk_index.empty() && fs::exists(source));
+            flip(source.string(),at);
+        }
+        e.kv_disk_scan_dir(root.string(),false);
+        assert(e.kv_disk_index.size()==1);
+        fs::rename(source,root/"untouched");
+        fs::create_symlink(valid,source);
+        e.kv_disk_enforce();
+        assert(e.kv_disk_index.empty() && fs::is_symlink(source) && fs::exists(valid));
+        fs::remove(source);
+        fs::rename(valid,source);
+        e.kv_disk_scan_dir(root.string(),false);
+        assert(e.kv_disk_index.size()==1);
+        e.kv_disk_enforce();
+        assert(e.kv_disk_index.empty() && !fs::exists(source));
         assert(fs::is_empty(cold) && fs::remove(cold));
         fs::remove_all(root);
         puts("Verified disk identity across eviction, MTP and image bounds, file changes, spill coalescing and moves");

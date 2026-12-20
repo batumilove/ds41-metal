@@ -6,6 +6,14 @@ headroom. A four-layer probe still pins tens of gigabytes. All probes use
 synthetic sequences, the local model directory and the normal shader path.
 They neither listen on a port nor use the production disk tiers.
 
+`make test-disk` creates a private temporary directory, uses real Metal
+buffers without loading a model, and tests file identity, damaged keys,
+startup cleanup, concurrent spill coalescing, caps and tier migration.
+Run `./build/disk-test /path/to/private-test-mount` on a separate, empty
+test volume to require a real cross-device migration. The verifier creates
+its own subdirectory and rejects a mount on the same device as the warm
+directory. Never point tests at serving directories or the live cold volume.
+
 ```sh
 make prefill-verifier slice-verifier dual-verifier duplex-verifier
 make test-queue

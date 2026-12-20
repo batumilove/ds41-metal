@@ -558,6 +558,8 @@ struct DS41Engine {
         bool has_mtp_kv = false;
         bool cold = false;
         std::string path;
+        dev_t device = 0;
+        ino_t inode = 0;
         uint64_t bytes = 0;
         uint64_t used = 0;   // seconds since the epoch of the last store, load or lookup
         uint8_t moving = 0;  // 0 idle, 1 to warm, 2 to cold, 3 being deleted (set while a plan is carried out)
@@ -579,7 +581,7 @@ struct DS41Engine {
     };
     void kv_disk_init();
     void kv_disk_scan_dir(const std::string& dir, bool cold);
-    bool kv_disk_serialize(const KVSnapshot& snap, std::vector<uint8_t>& out) const;
+    id<MTLBuffer> kv_disk_serialize(const KVSnapshot& snap) const;
     bool kv_disk_store(KVSnapshot& snap, bool wait);
     bool kv_disk_load(const KvDiskEntry& match, KVSnapshot& snap, KvReadFailure& failure);
     bool kv_disk_find(const std::vector<int32_t>& prompt_ids, uint32_t min_len,

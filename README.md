@@ -47,10 +47,19 @@ Snapshots at or above that threshold go directly to cold storage when it
 is available. They stay there on a hit. Files contain request state and
 need the same access controls as prompts. Keep diagnostic tiers separate.
 
+Give each cache directory one writer. The candidate keeps the version 2
+file format and stages each write in one shared Metal buffer. On restore
+it fills a provisional snapshot directly, then installs it only after the
+file and token checks pass. It checks the indexed file identity and full
+token key before migration or eviction. Snapshot files have no checksum
+over the KV payload. These checks do not detect arbitrary payload damage
+or make concurrently modifying the cache from another process safe.
+
 ## Offline checks
 
 ```sh
 make test-queue
+make test-disk test-sequences test-metal
 python3 -B tests/test_verifiers.py
 make prefill-verifier slice-verifier dual-verifier duplex-verifier
 ```

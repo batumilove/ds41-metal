@@ -386,6 +386,7 @@ struct KVSnapshot {
     bool has_mtp_kv = false;
     bool pinned = false;
     std::string disk_path;   // warm or cold tier file holding this snapshot ("" = memory only)
+    bool disk_ok = true;     // false = memory only: a checkpoint that no request reads back
     uint64_t used = 0;       // seconds since the epoch of the last save or match
 };
 
@@ -405,6 +406,7 @@ struct EngineConfig {
     uint64_t kv_warm_bytes = 12ULL << 30;
     uint64_t kv_cold_bytes = 0;          // 0 = no cap
     uint32_t kv_cold_after_s = 4u * 60u * 60u;
+    uint64_t kv_cold_direct_bytes = 64ULL << 20;   // entries at least this large are written to the cold tier at once
     uint32_t max_chunk = 8192;
     std::vector<int32_t> shortlist_ids;
 };
@@ -524,7 +526,7 @@ struct DS41Engine {
     std::vector<int32_t> live_tokens;
     std::vector<KVSnapshot> kv_snapshots;
     void save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len, bool mtp_seeded, bool pinned = false,
-                          const std::vector<ImageSpanSig>* img_sigs = nullptr);
+                          const std::vector<ImageSpanSig>* img_sigs = nullptr, bool disk_ok = true);
     uint32_t restore_best_prefix(const std::vector<int32_t>& prompt_ids, bool& out_mtp_seeded, bool need_mtp,
                                  const std::vector<ImageSpanSig>* img_sigs = nullptr);
     uint32_t find_longest_common_prefix(const std::vector<int32_t>& prompt_ids, uint32_t max_len,
@@ -534,6 +536,7 @@ struct DS41Engine {
     void reset_kv();
 
     // Prefix KV disk tiers: warm on a local SSD, cold on a second directory.
+    id<MTLCommandQueue> kv_disk_queue = nil;   // staging blits run beside inference, not behind it on the shared queue
     struct KvDiskEntry {
         std::vector<int32_t> tokens;
         bool has_mtp_kv = false;

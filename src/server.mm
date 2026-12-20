@@ -1324,7 +1324,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     //  1. Pinned checkpoint right before the first <|User|> token (caches system prompt + all tool schemas across users/chats!)
     //  2. Turn-boundary checkpoints right before subsequent <|User|> tokens (prevents multi-KB fallback when prior thinking is stripped)
     //  3. Final checkpoint at main_end (right before trailing <think>)
-    struct PrefillSeg { uint32_t end_pos; bool save_snap; bool pinned; };
+    struct PrefillSeg { uint32_t end_pos; bool save_snap; bool pinned; bool disk_ok = true; };
     std::vector<PrefillSeg> segs;
     if (eff_prefix_cache && main_end > pos) {
         uint32_t last_cp = pos;
@@ -1359,7 +1359,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     if (eff_prefix_cache && !has_images && main_end >= pos + 2048u) {
         uint32_t end = (main_end - 128u) & ~127u;
         if (std::none_of(segs.begin(), segs.end(), [end](const PrefillSeg& s) {return s.end_pos + 256u > end;}))
-            segs.push_back(PrefillSeg{end, true, false});
+            segs.push_back(PrefillSeg{end, true, false, pos == 0});   // memory only once the prompt was restored: a follow-up extends the conversation and never reads it back
     }
     if (main_end > pos) {
         segs.push_back(PrefillSeg{main_end, eff_prefix_cache, false});
@@ -1442,7 +1442,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
             }
         }
         if (seg.save_snap && pos > 0) {
-            eng.save_kv_snapshot(prompt_ids, pos, mtp_kv_valid, seg.pinned, img_sigs_ptr);
+            eng.save_kv_snapshot(prompt_ids, pos, mtp_kv_valid, seg.pinned, img_sigs_ptr, seg.disk_ok);
         }
     }
     if (pos < total_prompt) {
@@ -2970,6 +2970,7 @@ int main(int argc, char** argv) {
                             "  --kv-cold-dir <path>   Cold tier for prefix KV snapshots on other storage (default: off)\n"
                             "  --kv-warm-mb <N>       Warm tier cap in MiB (default: 12288)\n"
                             "  --kv-cold-mb <N>       Cold tier cap in MiB, 0 for no cap (default: 0)\n"
+                            "  --kv-cold-direct-mb <N> Entries at least this large go straight to the cold tier (default: 64)\n"
                             "  --kv-cold-after-s <N>  Idle seconds before a warm entry moves to cold (default: 14400)\n"
                             "  --num-layers <N>       Override layer count (default: 40)\n"
                             "  --no-mtp               Disable DSpark MTP speculative decoding\n"
@@ -2995,6 +2996,7 @@ int main(int argc, char** argv) {
             else if (a == "--kv-cold-dir" && i + 1 < argc) cfg.kv_cold_dir = argv[++i];
             else if (a == "--kv-warm-mb" && i + 1 < argc) cfg.kv_warm_bytes = uint64_t(std::max(0, std::atoi(argv[++i]))) << 20;
             else if (a == "--kv-cold-mb" && i + 1 < argc) cfg.kv_cold_bytes = uint64_t(std::max(0, std::atoi(argv[++i]))) << 20;
+            else if (a == "--kv-cold-direct-mb" && i + 1 < argc) cfg.kv_cold_direct_bytes = uint64_t(std::max(0, std::atoi(argv[++i]))) << 20;
             else if (a == "--kv-cold-after-s" && i + 1 < argc) cfg.kv_cold_after_s = uint32_t(std::max(0, std::atoi(argv[++i])));
             else if (a == "--no-mtp") { use_mtp = false; cfg.load_mtp = false; }
             else if (a == "--no-ced") cfg.ced_prefill = false;

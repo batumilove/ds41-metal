@@ -179,15 +179,20 @@ if drafts:
         [blit endEncoding];
         spare.projected=true;
         [cb commit];''')
-# The serial method uses up to three command buffers per step. Record
-# all three intervals, and fail on an error in any of them.
+# Record both Engram splits, the optional prefill checkpoint before
+# layer eight and the final command buffer. Only the final wait publishes
+# a step time. The paired decode path has no prefill checkpoint.
 serial = s[forward:end]
-serial = once(serial,'        bool overlap_l1  =', '''        id<MTLCommandBuffer> earlier[2]={nil,nil};
+serial = once(serial,'        bool overlap_l1  =', '''        id<MTLCommandBuffer> earlier[3]={nil,nil,nil};
         unsigned pieces=0;
         bool overlap_l1  =''')
-assert serial.count('                [cb commit];') == 2
-serial = serial.replace('                [cb commit];','                earlier[pieces++]=cb; [cb commit];')
-marker = '        if (eng_grp) dispatch_group_wait(eng_grp, DISPATCH_TIME_FOREVER);'
+split = '\n                [cb commit];'
+if serial.count(split)!=3 or serial.count('[cb commit];')!=4 or dual.count('[cb commit];')!=1:
+    raise RuntimeError('Audit the verifier command buffer boundaries')
+serial = serial.replace(split,'''
+                if (pieces>=3) std::abort();
+                earlier[pieces++]=cb; [cb commit];''')
+marker = '\n        if (eng_grp) dispatch_group_wait(eng_grp, DISPATCH_TIME_FOREVER);'
 timing = '''
         probe_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime)*1e3;
         if (cb.status!=MTLCommandBufferStatusCompleted) std::abort();'''

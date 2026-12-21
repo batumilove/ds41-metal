@@ -15,6 +15,8 @@ finishes, including a tool call. The client runs the tool. Its follow-up
 enters as another request and can reuse an exact cached prefix. No slot is
 reserved between calls. The deployed reference serializes whole requests.
 
+The engine also contains an opt-in, exact two-stream target primitive. Start the binary with `--dual-decode` to allocate its second-lane work buffers and expose `dual_primitive=1` in the ready log when allocation succeeds. The HTTP scheduler remains serial until request-level rendezvous, sampler ownership, rollback and cancellation handling are qualified. This flag does not change live scheduling or output behavior.
+
 The candidate can give a second text request its first turn after two
 seconds of active work. With two requests running, each takes a turn of
 roughly four seconds. Handoffs occur only at a safe boundary, so a turn

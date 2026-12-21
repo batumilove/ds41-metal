@@ -410,6 +410,9 @@ struct EngineConfig {
     uint32_t kv_cold_after_s = 4u * 60u * 60u;
     uint64_t kv_cold_direct_bytes = 64ULL << 20;   // entries at least this large are written to the cold tier at once
     bool yield_prefill = true;
+    // Allocate the verified two-stream target workspace. The HTTP scheduler
+    // remains serial unless its request-level rendezvous is enabled.
+    bool dual_decode = false;
     uint32_t max_chunk = 8192;
     std::vector<int32_t> shortlist_ids;
 };
@@ -494,6 +497,14 @@ struct DS41Engine {
     } spare;
     bool reserve_encoder_checkpoint();
     bool exchange_prefill_sequence();
+
+    // Exact two-stream target verification primitive. Each lane keeps its own
+    // KV, engram and MTP state. The caller must coordinate sampling and commit
+    // state and must provide both sequence buffers.
+    id<MTLBuffer> second_topk = nil, second_rows = nil;
+    double probe_gpu_ms = 0;
+    int32_t paired(const int32_t* token_ids, uint32_t M, uint32_t start_pos,
+                   uint32_t split, uint32_t other_start, double* gpu_ms_out);
 
     // Reusable scratchpads (zero runtime allocations!)
     id<MTLBuffer> b_tok_ids = nil;

@@ -112,6 +112,28 @@ for driver in ('tree', 'measure'):
         self.assertEqual(s.count('lane?second_tree_kv:this->b_tree_comp_kv'),1)
         self.assertEqual(s.count('lane?second_tree_idx:this->b_tree_idx_k'),1)
 
+    def test_production_pair_matches_generated(self):
+        """Keep the production primitive synchronized with the verifier copy."""
+        here = Path(__file__).resolve().parent
+        root = self.path.parent
+        (root/'src').symlink_to(here.parent/'src', target_is_directory=True)
+        script = root/'tests/two_stream/generate.py'
+        script.parent.mkdir(parents=True)
+        shutil.copyfile(here/'two_stream/generate.py', script)
+        subprocess.run([sys.executable, '-B', script, '--drafts'], check=True)
+        generated = (root/'build/duplex/engine.mm').read_text()
+        production = (here.parent/'src/engine.mm').read_text()
+        ga = generated.index('int32_t DS41Engine::paired(')
+        gb = generated.index('void DS41Engine::flush_mtp(', ga)
+        pa = production.index('int32_t DS41Engine::paired(')
+        pb = production.rindex('\n} // namespace ds41')
+        generated_body = generated[ga:gb].strip().replace('cfg.test_layout==14', 'false')
+        production_body = production[pa:pb].strip().replace('cfg.test_layout==14', 'false')
+        self.assertEqual(generated.count('{'), generated.count('}'))
+        self.assertEqual(generated.count('int32_t DS41Engine::paired('), 1)
+        self.assertTrue(generated.rstrip().endswith('} // namespace ds41'))
+        self.assertEqual(production_body, generated_body)
+
     def test_rollback_on_relocated_sources(self):
         """Exercise the emitted rollback logic with ordinary CPU buffers."""
         here = Path(__file__).resolve().parent

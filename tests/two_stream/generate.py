@@ -17,6 +17,19 @@ out = root / ('build/duplex' if drafts else 'build/dual')
 out.mkdir(parents=True, exist_ok=True)
 h = (src/'engine.hpp').read_text()
 s = (src/'engine.mm').read_text()
+# Production may already expose the paired primitive after the ordinary
+# engine methods. The diagnostic generator emits its own copy before the
+# flush boundary, so remove that trailing production definition first.
+_existing_pair = s.find('int32_t DS41Engine::paired(')
+_flush = s.find('void DS41Engine::flush_mtp(')
+if _existing_pair >= 0 and (_flush < 0 or _existing_pair > _flush):
+    # The production definition reopens ds41 after the original namespace
+    # closes. Remove that wrapper together with the trailing definition.
+    _pair_ns = s.rfind('namespace ds41 {', 0, _existing_pair)
+    if _pair_ns >= 0 and not s[_pair_ns + len('namespace ds41 {'):_existing_pair].strip():
+        s = s[:_pair_ns]
+    else:
+        s = s[:_existing_pair]
 
 
 def once(s, a, b):
@@ -32,7 +45,8 @@ def piece(a,b):
 
 decl = """int32_t paired(const int32_t* token_ids, uint32_t M, uint32_t start_pos,
                    uint32_t split, uint32_t other_start, double* gpu_ms_out)"""
-h = once(h, '    void wait_engram_prefetch();', '''    id<MTLBuffer> second_topk = nil, second_rows = nil;
+if 'int32_t paired(' not in h:
+    h = once(h, '    void wait_engram_prefetch();', '''    id<MTLBuffer> second_topk = nil, second_rows = nil;
     double probe_gpu_ms = 0;
     '''+decl+''';
     void wait_engram_prefetch();''')
@@ -78,10 +92,11 @@ forward = s.index('int32_t DS41Engine::forward(')
 end = s.index('void DS41Engine::flush_mtp(', forward)
 dual = decl.replace('int32_t paired(', 'int32_t DS41Engine::paired(')+''' {
     @autoreleasepool {
-        if (!split || split>=M || M>12 || M>cfg.max_chunk || has_mtp ||
-            spare.kv.size()!=kv_caches.size() || start_pos+split>cfg.max_seq_len ||
+        if (!split || split>=M || M>12 || M>cfg.max_chunk || has_mtp || !cfg.load_lm_head ||
+            spare.kv.size()!=kv_caches.size() || !spare.hidden || !spare.mtp_x ||
+            !b_main_hidden || !b_mtp_main_x || start_pos+split>cfg.max_seq_len ||
             other_start+(M-split)>cfg.max_seq_len || !second_topk || !second_rows)
-            std::abort();
+            return -1;
         auto t0 = std::chrono::steady_clock::now();
         const bool return_all_logits=true, seed_mtp_kv=false, greedy_only=false;
         constexpr int ced_mode=0;
@@ -215,5 +230,11 @@ dual = once(dual, marker, marker+timing)
 s = s[:forward]+serial+dual+s[end:]
 # Same output observation buffer for both methods, after the last RMS.
 s = once(s,'b_x             = mtl.alloc_private_rw','b_x             = mtl.alloc_shared')
+if s.count('{') != s.count('}'):
+    raise RuntimeError('generated engine has unbalanced braces')
+if s.count('int32_t DS41Engine::paired(') != 1:
+    raise RuntimeError('generated engine must contain exactly one paired definition')
+if not s.rstrip().endswith('} // namespace ds41'):
+    raise RuntimeError('generated engine missing namespace terminator')
 (out/'engine.hpp').write_text(h)
 (out/'engine.mm').write_text(s)

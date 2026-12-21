@@ -61,6 +61,8 @@ python3 -B tests/partition/summarize.py "$trial/partition.log"
 the same runtime APIs as the server without loading the model or submitting
 any Metal commands.
 
+The production binary accepts `--dual-decode` to allocate the second-lane buffers used by the exact paired target primitive. The flag is preparation only. The HTTP scheduler still reports `dual_scheduler=serial` and does not pair live requests. The duplex verifier is the qualification path for this primitive.
+
 The 40-layer variants and the 21-layer prefix producer require an exclusive
 window. The operations runner
 sets `EXCLUSIVE_DUAL_TEST` only after checking that the production service

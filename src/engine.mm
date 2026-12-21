@@ -5003,6 +5003,22 @@ bool DS41Engine::init(const EngineConfig& config) {
     b_active_map    = mtl.alloc_shared(129280ull*4);
     b_img_mask      = mtl.alloc_shared(size_t(MC));
     b_dummy         = mtl.alloc_private_rw(256);
+    if (cfg.dual_decode) {
+        // These buffers hold the second lane's index-topk and packed residual
+        // rows. Use optional Metal allocations here so a preparation flag can
+        // fall back to the serial scheduler instead of aborting init().
+        auto optional_private = [&](NSUInteger length) -> id<MTLBuffer> {
+            return length ? [mtl.device newBufferWithLength:length
+                                                     options:MTLResourceStorageModePrivate] : nil;
+        };
+        second_topk = optional_private(std::min<size_t>(b_idx_topk.length, size_t(12) * 512u * 4u));
+        second_rows = optional_private(mtl.rows318.length);
+        if (!second_topk || !second_rows) {
+            second_topk = nil;
+            second_rows = nil;
+            std::fprintf(stderr, "[dual] second-lane workspace unavailable; serial target path only\n");
+        }
+    }
     if (cfg.load_vision) vision.init(mtl, repo);
     eng_event[0]    = [mtl.device newSharedEvent];
     eng_event[1]    = [mtl.device newSharedEvent];
@@ -5850,7 +5866,7 @@ bool DS41Engine::prime234(const LayerWeights& L,id<MTLBuffer> tok234,unsigned co
             mtl.set_buf(enc,more234,size_t(off)*1120u,0);
             mtl.set_buf(enc,b_kv,0,1);
             mtl.set_buf(enc,b_pre_next,0,2);mtl.set_buf(enc,b_post,0,3);mtl.set_buf(enc,b_comb,0,4);
-            
+
             mtl.disp_tg(enc,MTLSizeMake(1,B,1),MTLSizeMake(64,1,1));
             WqbRopeParams p{B,32768,1280,0u,0u,1u};
             mtl.set_pso(enc,PSO_prime234);
@@ -6924,7 +6940,7 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                 }
                 if(!scoresIndexed){
                     membar(mtl, enc);
-    
+
                     GemmParams AP{n_log, 129280, 1};
                     mtl.set_pso(enc, PSO_logits_argmax);
                     mtl.set_buf(enc, b_logits, 0, 0); mtl.set_buf(enc, b_argmax, 0, 1);
@@ -8377,5 +8393,893 @@ void DS41Engine::kv_disk_drain(double budget_s) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 }
+
+} // namespace ds41
+
+namespace ds41 {
+
+int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_pos,
+                   uint32_t split, uint32_t other_start, double* gpu_ms_out) {
+    @autoreleasepool {
+        if (!split || split>=M || M>12 || M>cfg.max_chunk || !has_mtp || !cfg.load_lm_head ||
+            spare.kv.size()!=kv_caches.size() || !spare.hidden || !spare.mtp_x ||
+            !b_main_hidden || !b_mtp_main_x || start_pos+split>cfg.max_seq_len ||
+            other_start+(M-split)>cfg.max_seq_len || !second_topk || !second_rows)
+            return -1;
+        auto t0 = std::chrono::steady_clock::now();
+        const bool return_all_logits=true, seed_mtp_kv=false, greedy_only=false;
+        constexpr int ced_mode=0;
+        const std::vector<EncodedImageSpan>* image_spans=nullptr;
+        constexpr bool is_tree=false;
+        constexpr uint32_t n_alt=0, tree_trunk=0, leaf_depth=1;
+        dispatch_group_t eng_grp=nullptr;
+        mtl.ordered=true;
+        wait_engram_prefetch();
+        // Each stream owns its compressed n-gram history. Only the destination
+        // for this step's lookup vectors is packed. No cross-stream n-grams.
+        for (unsigned lane=0; lane<2; ++lane) {
+            const uint32_t a = lane ? split : 0;
+            const uint32_t w = lane ? M-split : split;
+            const uint32_t pos = lane ? other_start : start_pos;
+            auto& live = lane ? spare.live : live_tokens;
+            if (live.size()!=pos) std::abort();
+            live.insert(live.end(),token_ids+a,token_ids+a+w);
+            if (lane) engram.seq_cache.swap(spare.seq);
+            engram.update_tokens(token_ids+a,w,pos);
+            for (unsigned k=0; k<2; ++k) {
+                if (cfg.num_layers <= (k ? 14 : 1) && !(k && false)) continue;
+                auto* dst=static_cast<uint16_t*>(b_eng_in[k].contents)+6144u*a;
+                engram.fetch_engram_bf16(k,pos,w,dst);
+            }
+            if (lane) engram.seq_cache.swap(spare.seq);
+        }
+        std::memcpy([b_tok_ids contents], token_ids, M * sizeof(int32_t));
+        bool is_prefill = (M > 8);
+        int eff_ced = 0;
+        if (cfg.ced_prefill && cfg.num_layers > 20) {
+            if (ced_mode < 0) eff_ced = (is_prefill && start_pos == 0 && M > 128) ? 2 : 0;
+            else eff_ced = ced_mode; // 0=none, 1=skip L20..39, 2=tail128
+        }
+        bool do_ced_skip = (eff_ced > 0);
+        uint32_t cur_M = M;
+        uint32_t cur_start_pos = start_pos;
+
+        id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+
+        id<MTLBuffer> cur_h = b_h, nxt_h = b_h_tmp;
+        id<MTLBuffer> cur_pre = b_pre, nxt_pre = b_pre_next;
+
+        {
+            NormParams NP{cur_M, 5120, 0.0f};
+            mtl.set_pso(enc, PSO_embed_lookup_expand_hc);
+            mtl.set_buf(enc, b_tok_ids, 0, 0); mtl.set_buf(enc, embed_w, 0, 1);
+            mtl.set_buf(enc, cur_h, 0, 2); mtl.set_buf(enc, cur_pre, 0, 3);
+            mtl.set_bytes(enc, &NP, sizeof(NP), 4);
+            mtl.disp_th(enc, MTLSizeMake(5120, cur_M, 1), MTLSizeMake(256, 1, 1));
+            membar(mtl, enc);
+        }
+        bool has_img_in_chunk = false;
+        if (image_spans && !image_spans->empty()) {
+            uint8_t* msk = (uint8_t*)[b_img_mask contents];
+            std::memset(msk, 0, cur_M);
+            struct ImgMergeP { uint32_t start_m, n_tok, D; };
+            for (const auto& sp : *image_spans) {
+                uint32_t sp_end = sp.start_pos + sp.n_tokens;
+                uint32_t ch_end = cur_start_pos + cur_M;
+                uint32_t ov_s = std::max(sp.start_pos, cur_start_pos);
+                uint32_t ov_e = std::min(sp_end, ch_end);
+                if (ov_s < ov_e) {
+                    has_img_in_chunk = true;
+                    uint32_t loc_s = ov_s - cur_start_pos;
+                    uint32_t cnt = ov_e - ov_s;
+                    uint32_t sp_off = ov_s - sp.start_pos;
+                    std::memset(msk + loc_s, 1, cnt);
+                    ImgMergeP IMP{loc_s, cnt, 5120u};
+                    mtl.set_pso(enc, PSO_overwrite_hc_embed_span);
+                    mtl.set_buf(enc, cur_h, 0, 0);
+                    mtl.set_buf(enc, sp.embeds, size_t(sp_off) * 5120u * 2u, 1);
+                    mtl.set_bytes(enc, &IMP, sizeof(IMP), 2);
+                    mtl.disp_th(enc, MTLSizeMake(5120, cnt, 1), MTLSizeMake(256, 1, 1));
+                }
+            }
+            if (has_img_in_chunk) membar(mtl, enc);
+        }
+
+        id<MTLBuffer> comp[2]={b_dummy,b_dummy}, index[2]={b_dummy,b_dummy};
+        uint32_t topk[2]={0,0};
+        bool ready[2]={false,false}, pre_already_ready=false, ced_encoder_only=false;
+        for (int i=0; i<cfg.num_layers; ++i) {
+            const auto& L=layers[i];
+            id<MTLBuffer> freqs=(L.compress_ratio>0) ? freqs_comp : freqs_swa;
+            if (L.engram_slot >= 0) {
+                encode_fp8_linear(mtl, enc, b_eng_in[L.engram_slot], L.eng_wkv, b_eng_kv, cur_M);
+                membar(mtl, enc);
+                EngramParams EP{cur_M, 5120, 4, 1e-20f, 1e-6f};
+                if (has_img_in_chunk) {
+                    mtl.set_pso(enc, PSO_engram_gate_add_masked);
+                    mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, b_eng_kv, 0, 1);
+                    mtl.set_buf(enc, L.eng_q_weight, 0, 2); mtl.set_buf(enc, L.eng_k_weight, 0, 3);
+                    mtl.set_buf(enc, b_img_mask, 0, 4); mtl.set_bytes(enc, &EP, sizeof(EP), 5);
+                } else {
+                    mtl.set_pso(enc, PSO_engram_gate_add);
+                    mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, b_eng_kv, 0, 1);
+                    mtl.set_buf(enc, L.eng_q_weight, 0, 2); mtl.set_buf(enc, L.eng_k_weight, 0, 3);
+                    mtl.set_bytes(enc, &EP, sizeof(EP), 4);
+                }
+                mtl.disp_tg(enc, MTLSizeMake(4, cur_M, 1), MTLSizeMake(256, 1, 1));
+                membar(mtl, enc);
+                pre_already_ready = false;
+            }
+
+            if (has_mtp && (i >= cfg.num_layers-3)) {
+                uint32_t slot = uint32_t(i - (cfg.num_layers-3));
+                NormParams NP{cur_M, 5120, 0.0f};
+                mtl.set_pso(enc, PSO_collect_hc_mean);
+                mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, b_main_hidden, 0, 1);
+                mtl.set_bytes(enc, &NP, sizeof(NP), 2); mtl.set_bytes(enc, &slot, 4, 3);
+                mtl.disp_th(enc, MTLSizeMake(5120, cur_M, 1), MTLSizeMake(256, 1, 1));
+            }
+            constexpr bool hit234=false, layer20_ced_precomputed=false;
+            if (!pre_already_ready) {
+                encode_hc_rms(mtl, enc, cur_h, b_inv_rms, cur_M);
+                {
+                    NormParams NP{cur_M, 5120, 1e-20f};
+                    mtl.set_pso(enc, PSO_hc_pre_rmsnorm);
+                    mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, cur_pre, 0, 1);
+                    mtl.set_buf(enc, L.attn_norm, 0, 2); mtl.set_buf(enc, b_x, 0, 3);
+                    mtl.set_bytes(enc, &NP, sizeof(NP), 4);
+                    mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
+                }
+                membar(mtl, enc);
+            }
+
+            if(!hit234)encode_hc_dots(mtl, enc, cur_h, L.hc_attn_fn, b_inv_rms, b_hc_mixes, cur_M);
+            if(!hit234)encode_qkv(mtl,enc,b_x,L,b_qr,b_kv,cur_M);
+            if (L.is_kv_source) {
+                if (L.compress_ratio == 2) {
+                    encode_bf16_linear(mtl, enc, b_x, L.comp_wkv, b_comp_kv_raw, cur_M, 512, 5120, true);
+                    encode_bf16_linear(mtl, enc, b_x, L.comp_wgate, b_comp_gate_raw, cur_M, 512, 5120, true);
+                } else {
+                    encode_bf16_linear(mtl, enc, b_x, L.comp_wkv, b_comp_kv_raw, cur_M, 512, 5120, false);
+                }
+            }
+            if (L.is_index_source) {
+                encode_bf16_linear(mtl, enc, b_x, L.idx_weights_proj, b_idx_w, cur_M, 32, 5120, false);
+            }
+            membar(mtl, enc);
+
+            encode_hc_sinkhorn(mtl, enc, b_hc_mixes, L.hc_attn_scale, L.hc_attn_base, nxt_pre, b_post, b_comb, cur_M);
+            membar(mtl,enc);
+            for (unsigned lane=0; lane<2; ++lane) {
+                const size_t base = lane ? split : 0;
+                const uint32_t cur_M=lane ? M-split : split;
+                const uint32_t cur_start_pos=lane ? other_start : start_pos;
+                const uint32_t eff_trunk=cur_M;
+                auto& C=lane ? spare.kv[i] : kv_caches[i];
+                auto& shared_topk_len=topk[lane];
+                auto& ready318=ready[lane];
+                auto& shared_comp_kv=comp[lane];
+                auto& shared_idx_k=index[lane];
+                size_t shared_alt_comp_off=0, shared_alt_idx_off=0;
+                uint32_t shared_alt_comp_pos=0xffffffffu;
+                id<MTLBuffer> b_idx_topk = lane ? second_topk : this->b_idx_topk;
+                id<MTLBuffer> packed_rows = lane ? second_rows : mtl.rows318;
+            uint32_t comp_len = 0, topk_comp = 0, comp_start = 0, n_new_comp = 0, ratio = 0, end_pos = 0;
+            uint32_t cur_eff_trunk = is_tree ? eff_trunk : cur_M;
+            bool do_kv_src = false, do_idx_src = false, do_tree_alt_comp = false;
+            uint32_t kv_src_slot = (i == 2) ? 0u : ((i == 8) ? 1u : ((i == 14) ? 2u : 3u));
+            if (L.compress_ratio > 0) {
+                ratio = (uint32_t)L.compress_ratio;
+                end_pos = cur_start_pos + cur_eff_trunk;
+                comp_len = end_pos / ratio;
+                comp_start = cur_start_pos / ratio;
+                n_new_comp = comp_len - comp_start;
+                do_kv_src = (L.is_kv_source && !layer20_ced_precomputed);
+                if (do_kv_src) {
+                    shared_comp_kv = C.comp_kv; shared_idx_k = C.idx_k;
+                    shared_alt_comp_off = size_t(kv_src_slot) * 2ULL * 512ULL * 2ULL;
+                    shared_alt_idx_off  = size_t(kv_src_slot) * 2ULL * 128ULL * 2ULL;
+                    if (is_tree && ratio == 2u && ((cur_start_pos+leaf_depth) & 1u) != 0u) {
+                        shared_alt_comp_pos = (cur_start_pos+leaf_depth) / 2u;
+                        do_tree_alt_comp = true;
+                    } else if (is_tree && ratio == 1u) {
+                        shared_alt_comp_pos = cur_start_pos + leaf_depth;
+                        do_tree_alt_comp = true;
+                    } else {
+                        shared_alt_comp_pos = 0xFFFFFFFFu;
+                    }
+                }
+                if (L.is_index_source) {
+                    if (comp_len == 0) shared_topk_len = 0;
+                    else { shared_topk_len = std::min(512u, comp_len); do_idx_src = true; }
+                }
+                topk_comp = shared_topk_len;
+            }
+
+            // WAVE 2 (CONCURRENT): hc_attn_dots + wq_a + wkv + comp_wkv/wgate + idx_weights_proj (+ ring copy if multi-tok start_pos>0)!
+            // Logical lookback is 128. Leave room in a 256-entry ring for
+            // speculative writes so rejection never evicts a committed key.
+            const bool direct_ring = cur_M <= 12u;
+            // Before a selection is needed, the selector returns [0,n)
+            // in order and masks the rest. Query the same rows directly.
+            // Always update index keys for subsequent, longer requests.
+            const bool direct102=mtl.ordered && fast_attention && direct_ring && ratio && ratio<=2u &&
+                topk_comp>0u && comp_len==topk_comp && comp_len<512u;
+            if(direct102)do_idx_src=false;
+            bool need_win_concat = (!direct_ring && cur_M > 1u && cur_start_pos > 0u && !(do_ced_skip && i >= 20));
+            uint32_t old_cnt = need_win_concat ? std::min(cur_start_pos, 128u) : 0u;
+            uint32_t old_start = need_win_concat ? (cur_start_pos - old_cnt) : 0u;
+            if (need_win_concat) {
+                RingCopyParams RCP{old_start, old_cnt, 256u};
+                mtl.set_pso(enc, PSO_copy_ring_to_linear);
+                mtl.set_buf(enc, C.win_kv, 0, 0); mtl.set_buf(enc, b_win_concat, 0, 1);
+                mtl.set_bytes(enc, &RCP, sizeof(RCP), 2);
+                mtl.disp_th(enc, MTLSizeMake(128, old_cnt, 1), MTLSizeMake(128, 1, 1));
+            }
+            // Only small ordered batches read the window directly.
+            // Their register-resident normalization preserves the eight
+            // original partial sums. The ring write is independent of Q.
+            const bool direct_norm=direct_ring && mtl.ordered && cur_M>0u;
+            if(!hit234){
+                NormParams NP{cur_M, 1280, 1e-20f};
+                mtl.set_pso(enc,direct_norm?PSO_q163_3:PSO_rmsnorm_bf16);
+                mtl.set_buf(enc,b_qr,base*1280*2,0); mtl.set_buf(enc, L.q_norm, 0, 1);
+                mtl.set_buf(enc, b_qr_norm, 0, 2); mtl.set_bytes(enc, &NP, sizeof(NP), 3);
+                mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            auto write_window=[&](){
+                uint32_t w_start = (cur_M > 128) ? (cur_M - 128) : 0;
+                KvFusedParams KP{cur_M, cur_start_pos, 256, w_start, 1e-20f, tree_trunk, leaf_depth};
+                mtl.set_pso(enc,direct_norm?PSO_kv163_3:PSO_kv_norm_rope_win_write);
+                mtl.set_buf(enc,b_kv,base*512*2,0); mtl.set_buf(enc, L.kv_norm, 0, 1);
+                mtl.set_buf(enc, freqs, 0, 2);
+                mtl.set_buf(enc, (need_win_concat ? b_win_concat : b_kv_norm), (need_win_concat ? size_t(old_cnt) * 512 * 2 : 0), 3);
+                mtl.set_buf(enc, C.win_kv, 0, 4); mtl.set_bytes(enc, &KP, sizeof(KP), 5);
+                mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(128, 1, 1));
+            };
+            if(!direct_norm)write_window();
+            if (do_kv_src) {
+                if (ratio == 2) {
+                    if (return_all_logits && cur_M <= 12 && (i == 2 || i == 8 || i == 14)) {
+                        int rs = (i == 2) ? 0 : ((i == 8) ? 1 : 2);
+                        mtl.set_pso(enc, PSO_save_r2_verify_snap);
+                        mtl.set_buf(enc,b_comp_kv_raw,base*512*(ratio==2?4:2),0); mtl.set_buf(enc,b_comp_gate_raw,base*512*4,1);
+                        [enc setBuffer:b_r2_snap_kv[rs] offset:base*512u*4u atIndex:2]; [enc setBuffer:b_r2_snap_gt[rs] offset:base*512u*4u atIndex:3];
+                        mtl.set_bytes(enc, &cur_M, 4, 4);
+                        mtl.disp_th(enc, MTLSizeMake(512, cur_M, 1), MTLSizeMake(256, 1, 1));
+                    }
+                    if (n_new_comp > 0) {
+                        CompR2Params CP{cur_eff_trunk, 512, cur_start_pos, 1e-20f};
+                        mtl.set_pso(enc, PSO_compressor_r2_pool);
+                        mtl.set_buf(enc,b_comp_kv_raw,base*512*(ratio==2?4:2),0); mtl.set_buf(enc,b_comp_gate_raw,base*512*4,1);
+                        mtl.set_buf(enc, C.comp_kv_st, 0, 2); mtl.set_buf(enc, C.comp_sc_st, 0, 3);
+                        mtl.set_buf(enc, L.comp_norm, 0, 4); mtl.set_buf(enc, b_latent, 0, 5);
+                        mtl.set_bytes(enc, &CP, sizeof(CP), 6);
+                        mtl.disp_tg(enc, MTLSizeMake(n_new_comp, 1, 1), MTLSizeMake(512, 1, 1));
+                    }
+                    if (do_tree_alt_comp) {
+                        mtl.set_pso(enc, PSO_compressor_r2_pool_alt_v15);
+                        mtl.set_buf(enc,b_comp_kv_raw,base*512*(ratio==2?4:2),0); mtl.set_buf(enc,b_comp_gate_raw,base*512*4,1);
+                        mtl.set_buf(enc, L.comp_norm, 0, 2); mtl.set_buf(enc, b_tree_comp_kv, shared_alt_comp_off, 3);
+                        uint32_t branch[2]={tree_trunk,leaf_depth};
+                        mtl.set_bytes(enc,branch,sizeof(branch),4);
+                        mtl.disp_tg(enc, MTLSizeMake(n_alt, 1, 1), MTLSizeMake(512, 1, 1));
+                    }
+                    if ((end_pos & 1u) != 0u) {
+                        if (n_new_comp > 0 || do_tree_alt_comp) membar(mtl, enc);
+                        uint32_t last_idx = cur_eff_trunk - 1;
+                        mtl.set_pso(enc, PSO_compressor_r2_save_tail);
+                        mtl.set_buf(enc,b_comp_kv_raw,base*512*(ratio==2?4:2),0); mtl.set_buf(enc,b_comp_gate_raw,base*512*4,1);
+                        mtl.set_buf(enc, C.comp_kv_st, 0, 2); mtl.set_buf(enc, C.comp_sc_st, 0, 3);
+                        mtl.set_bytes(enc, &last_idx, 4, 4);
+                        mtl.disp_th(enc, MTLSizeMake(512, 1, 1), MTLSizeMake(256, 1, 1));
+                    }
+                } else {
+                    NormParams NP{cur_M, 512, 1e-20f};
+                    mtl.set_pso(enc, PSO_rmsnorm_bf16);
+                    mtl.set_buf(enc,b_comp_kv_raw,base*512*(ratio==2?4:2),0); mtl.set_buf(enc, L.comp_norm, 0, 1);
+                    mtl.set_buf(enc, b_latent, 0, 2); mtl.set_bytes(enc, &NP, sizeof(NP), 3);
+                    mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
+                }
+            }
+            membar(mtl, enc);
+
+            // For long contexts submit Q alongside the index scores.
+            // Both are ready at the barrier before index selection.
+            bool wqb_fused_rope = (cur_M >= 1 && cur_M <= 12);
+            const bool overlap_query=mtl.ordered && wqb_fused_rope &&
+                                     do_idx_src && comp_len>shared_topk_len;
+            auto project_query=[&](){
+                if(hit234)return;
+                if (!mtl.ordered && !is_tree && cur_M>=mtl.mma_from && cur_M<=12u && L.wq_b.packed) {
+                    encode_packed(mtl,enc,b_qr_norm,L.wq_b,b_q,cur_M,2,freqs,cur_start_pos);
+                } else if (wqb_fused_rope && dense_apply(mtl,enc,b_qr_norm,L.wq_b,b_q,cur_M,0u,
+                                        freqs,cur_start_pos,tree_trunk,leaf_depth)) {
+                    // Rotation is included in the matching small-batch kernel.
+                } else if (wqb_fused_rope) {
+                    WqbRopeParams WP{cur_M, L.wq_b.N, L.wq_b.K, cur_start_pos, tree_trunk, leaf_depth};
+                    static const PsoId wk[13] = {PSO_COUNT, PSO_wq_b_rope_v4_m1, PSO_wq_b_rope_v4_m2, PSO_wq_b_rope_v4_m3, PSO_wq_b_rope_v4_m4,
+                                                 PSO_wq_b_rope_v4_m5, PSO_wq_b_rope_v4_m6, PSO_wq_b_rope_v4_m7, PSO_wq_b_rope_v12_m8,
+                                                 PSO_wq_b_rope_v12_m9, PSO_wq_b_rope_v12_m10, PSO_wq_b_rope_v12_m11, PSO_wq_b_rope_v12_m12};
+                    mtl.set_pso(enc, wk[cur_M]);
+                    mtl.set_buf(enc, b_qr_norm, 0, 0); mtl.set_buf(enc, L.wq_b.w, 0, 1);
+                    mtl.set_buf(enc, L.wq_b.s, 0, 2); mtl.set_buf(enc, freqs, 0, 3);
+                    mtl.set_buf(enc, b_q, 0, 4); mtl.set_bytes(enc, &WP, sizeof(WP), 5);
+                    uint32_t wqb_gx = (cur_M <= 7) ? ((L.wq_b.N + 3u) / 4u) : ((L.wq_b.N + 1u) / 2u);
+                    mtl.disp_tg(enc, MTLSizeMake(wqb_gx, 1, 1), MTLSizeMake(32, 1, 1));
+                } else {
+                    encode_fp8_linear(mtl, enc, b_qr_norm, L.wq_b, b_q, cur_M);
+                }
+            };
+            if(!overlap_query)project_query();
+            if(direct_norm)write_window();
+            if (do_kv_src && n_new_comp > 0) {
+                encode_bf16_linear(mtl, enc, b_latent, L.idx_wk, b_comp_gate_raw, n_new_comp, 128, 512, false);
+            }
+            if (do_kv_src && do_tree_alt_comp) {
+                id<MTLBuffer> alt_lat_buf = (ratio == 2u) ? b_tree_comp_kv : b_latent;
+                size_t alt_lat_off = (ratio == 2u) ? shared_alt_comp_off : (size_t(tree_trunk) * 512ULL * 2ULL);
+                encode_bf16_linear(mtl, enc, alt_lat_buf, L.idx_wk, b_tree_tmp_idx, n_alt, 128, 512, false, alt_lat_off);
+            }
+            if (do_idx_src) {
+                encode_fp8_linear(mtl, enc, b_qr_norm, L.idx_wq_b, b_idx_q, cur_M);
+            }
+            membar(mtl, enc);
+
+            // WAVE 5: SKIPPED COMPLETELY on normal decode layers when wqb_fused_rope == true!
+            if (!wqb_fused_rope || (do_kv_src && (n_new_comp > 0 || do_tree_alt_comp)) || do_idx_src) {
+                if (!wqb_fused_rope) {
+                    RopeParams RP{cur_M, 64, 512, 64, cur_start_pos, 0, 1, tree_trunk, leaf_depth};
+                    mtl.set_pso(enc, PSO_rope_apply);
+                    mtl.set_buf(enc, b_q, 0, 0); mtl.set_buf(enc, freqs, 0, 1);
+                    mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                    mtl.disp_th(enc, MTLSizeMake(32, 64, cur_M), MTLSizeMake(32, 4, 1));
+                }
+                if (do_kv_src && n_new_comp > 0) {
+                    NormParams NP{n_new_comp, 128, 1e-20f};
+                    mtl.set_pso(enc, PSO_rmsnorm_bf16);
+                    mtl.set_buf(enc, b_comp_gate_raw, 0, 0); mtl.set_buf(enc, L.idx_k_norm, 0, 1);
+                    mtl.set_buf(enc, C.idx_k, size_t(comp_start) * 128 * 2, 2);
+                    mtl.set_bytes(enc, &NP, sizeof(NP), 3);
+                    mtl.disp_tg(enc, MTLSizeMake(n_new_comp, 1, 1), MTLSizeMake(128, 1, 1));
+
+                    RopeParams RP{n_new_comp, 1, 512, 64, comp_start * ratio, 0, ratio};
+                    mtl.set_pso(enc, PSO_rope_apply);
+                    mtl.set_buf(enc, b_latent, 0, 0); mtl.set_buf(enc, freqs_comp, 0, 1);
+                    mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                    mtl.disp_th(enc, MTLSizeMake(32, 1, n_new_comp), MTLSizeMake(32, 1, 1));
+                }
+                if (do_kv_src && do_tree_alt_comp) {
+                    NormParams NP{n_alt, 128, 1e-20f};
+                    mtl.set_pso(enc, PSO_rmsnorm_bf16);
+                    mtl.set_buf(enc, b_tree_tmp_idx, 0, 0); mtl.set_buf(enc, L.idx_k_norm, 0, 1);
+                    mtl.set_buf(enc, b_tree_idx_k, shared_alt_idx_off, 2);
+                    mtl.set_bytes(enc, &NP, sizeof(NP), 3);
+                    mtl.disp_tg(enc, MTLSizeMake(n_alt, 1, 1), MTLSizeMake(128, 1, 1));
+
+                    id<MTLBuffer> alt_lat_buf = (ratio == 2u) ? b_tree_comp_kv : b_latent;
+                    size_t alt_lat_off = (ratio == 2u) ? shared_alt_comp_off : (size_t(tree_trunk) * 512ULL * 2ULL);
+                    RopeParams RP{n_alt, 1, 512, 64, shared_alt_comp_pos * ratio, 0, 0};
+                    mtl.set_pso(enc, PSO_rope_apply);
+                    mtl.set_buf(enc, alt_lat_buf, alt_lat_off, 0); mtl.set_buf(enc, freqs_comp, 0, 1);
+                    mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                    mtl.disp_th(enc, MTLSizeMake(32, 1, n_alt), MTLSizeMake(32, 1, 1));
+                }
+                if (do_idx_src) {
+                    RopeParams RP{cur_M, 32, 128, 64, cur_start_pos, 0, 1, tree_trunk, leaf_depth};
+                    mtl.set_pso(enc, PSO_rope_apply);
+                    mtl.set_buf(enc, b_idx_q, 0, 0); mtl.set_buf(enc, freqs_comp, 0, 1);
+                    mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                    mtl.disp_th(enc, MTLSizeMake(32, 32, cur_M), MTLSizeMake(32, 4, 1));
+                }
+                membar(mtl, enc);
+            }
+
+            if (do_kv_src && (n_new_comp > 0 || do_tree_alt_comp)) {
+                if (n_new_comp > 0) {
+                    RopeParams RP{n_new_comp, 1, 128, 64, comp_start * ratio, 0, ratio};
+                    mtl.set_pso(enc, PSO_rope_apply);
+                    mtl.set_buf(enc, C.idx_k, size_t(comp_start) * 128 * 2, 0);
+                    mtl.set_buf(enc, freqs_comp, 0, 1);
+                    mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                    mtl.disp_th(enc, MTLSizeMake(32, 1, n_new_comp), MTLSizeMake(32, 1, 1));
+
+                    AttnParams CP_W{n_new_comp, 1, 512, cfg.max_seq_len, 0, 0, comp_start, 0, 0, 0.0f};
+                    mtl.set_pso(enc, PSO_window_kv_write);
+                    mtl.set_buf(enc, b_latent, 0, 0); mtl.set_buf(enc, C.comp_kv, 0, 1);
+                    mtl.set_bytes(enc, &CP_W, sizeof(CP_W), 2);
+                    mtl.disp_th(enc, MTLSizeMake(512, n_new_comp, 1), MTLSizeMake(128, 1, 1));
+                }
+                if (do_tree_alt_comp) {
+                    RopeParams RP{n_alt, 1, 128, 64, shared_alt_comp_pos * ratio, 0, 0};
+                    mtl.set_pso(enc, PSO_rope_apply);
+                    mtl.set_buf(enc, b_tree_idx_k, shared_alt_idx_off, 0);
+                    mtl.set_buf(enc, freqs_comp, 0, 1);
+                    mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                    mtl.disp_th(enc, MTLSizeMake(32, 1, n_alt), MTLSizeMake(32, 1, 1));
+                    if (ratio == 1u) {
+                        AttnParams CP_A{n_alt, 1, 512, 2, 0, 0, 0, 0, 0, 0.0f};
+                        mtl.set_pso(enc, PSO_window_kv_write);
+                        mtl.set_buf(enc, b_latent, size_t(tree_trunk) * 512ULL * 2ULL, 0);
+                        mtl.set_buf(enc, b_tree_comp_kv, shared_alt_comp_off, 1);
+                        mtl.set_bytes(enc, &CP_A, sizeof(CP_A), 2);
+                        mtl.disp_th(enc, MTLSizeMake(512, n_alt, 1), MTLSizeMake(128, 1, 1));
+                    }
+                }
+                membar(mtl, enc);
+            }
+            if (do_idx_src) {
+                IndexerParams IP{cur_M, 32, 128, comp_len, ratio, shared_topk_len, cur_start_pos, 0,
+                                 uint32_t(is_prefill), 0, 0, 2048, 8, 1.0f / 64.0f, tree_trunk, leaf_depth, shared_alt_comp_pos};
+                if (comp_len > shared_topk_len) {
+                    if (cur_M <= 5u && comp_len >= 4096u) {
+                        mtl.set_pso(enc, PSO_indexer_scores_mpp_v15);
+                        mtl.set_buf(enc, b_idx_q, 0, 0); mtl.set_buf(enc, shared_idx_k, 0, 1);
+                        mtl.set_buf(enc,b_idx_w,base*32*2,2); mtl.set_buf(enc, b_idx_scores, 0, 3);
+                        mtl.set_bytes(enc, &IP, sizeof(IP), 4);
+                        mtl.set_buf(enc, b_tree_idx_k, shared_alt_idx_off, 5);
+                        mtl.disp_tg(enc, MTLSizeMake((comp_len + 63) / 64, 1, 1), MTLSizeMake(128, 1, 1));
+                    } else {
+                        mtl.set_pso(enc, PSO_indexer_scores_mma);
+                        mtl.set_buf(enc, b_idx_q, 0, 0); mtl.set_buf(enc, shared_idx_k, 0, 1);
+                        mtl.set_buf(enc,b_idx_w,base*32*2,2); mtl.set_buf(enc, b_idx_scores, 0, 3);
+                        mtl.set_bytes(enc, &IP, sizeof(IP), 4);
+                        mtl.set_buf(enc, b_tree_idx_k, shared_alt_idx_off, 5);
+                        mtl.disp_tg(enc, MTLSizeMake((comp_len + 63) / 64, cur_M, 1), MTLSizeMake(128, 1, 1));
+                    }
+                    if(overlap_query)project_query();
+                    membar(mtl, enc);
+                }
+                const bool wide_selection=cur_M<=12u && comp_len>shared_topk_len;
+                mtl.set_pso(enc,wide_selection?PSO_idx93_1024_11_1_1_0:PSO_exact_index_select);
+                mtl.set_buf(enc, b_idx_scores, 0, 0); mtl.set_buf(enc, b_idx_topk, 0, 1);
+                mtl.set_bytes(enc, &IP, sizeof(IP), 2);
+                mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(wide_selection?1024u:256u, 1, 1));
+                membar(mtl, enc);
+            }
+
+            // Any change to the selected indices or their KV source
+            // invalidates the gather before it is considered for reuse.
+            if(do_kv_src || do_idx_src || L.is_index_source || L.is_kv_source)ready318=false;
+            // WAVE 6: CSA2 Attention WITH FUSED INVERSE-ROPE (8-SG Split-K for M<=8, 32x64 MMA for M>=16!)
+            {
+                bool use_linear_win = (!direct_ring && cur_M > 1u);
+                uint32_t win_base = need_win_concat ? old_start : (use_linear_win ? cur_start_pos : 0u);
+                id<MTLBuffer> win_buf = need_win_concat ? b_win_concat : (use_linear_win ? b_kv_norm : C.win_kv);
+                // A row's numerical reduction order is set by its position.
+                // If the batch straddles the changeover, retain the sparse
+                // result for every early row including branches of the tree.
+                const uint32_t boundary=ratio*96u;
+                bool use_tiles=fast_attention && direct_ring && topk_comp>=96u && topk_comp<=512u &&
+                   b_idx_scores.length>=size_t(cur_M)*64u*640u*sizeof(float);
+                if(use_tiles){
+                    AttnParams AP{cur_M,64,512,128,comp_len,topk_comp,cur_start_pos,0,0,1.0f/std::sqrt(512.0f),tree_trunk,leaf_depth,shared_alt_comp_pos};
+                    uint32_t count=(128u+topk_comp+31u)&~31u;
+                    if(direct102)AP.win_base_pos=ratio;
+                    // Even the first position needs the full window and
+                    // 512 compressed keys. This also covers tree leaves.
+                    const bool full_tiles=topk_comp==512u && cur_start_pos+1u>=512u*ratio;
+                    const bool qfast=full_tiles;
+                    const bool vnarrow=full_tiles && cur_M<=2u;
+                    const bool pack318=full_tiles && qfast && mtl.ordered && !direct102 && cur_M<=12u;
+                    const bool query318=pack318 && ready318;
+                    if(pack318 && !ready318){
+                        // The first query still reads the source while
+                        // gathering. Its existing barrier protects the
+                        // value pass and all following queries.
+                        mtl.set_pso(enc,PSO_pack318_8_1);
+                        mtl.set_buf(enc,shared_comp_kv,0,0);
+                        mtl.set_buf(enc,b_idx_topk,0,1);
+                        mtl.set_buf(enc,b_tree_comp_kv,shared_alt_comp_off,2);
+                        mtl.set_buf(enc,packed_rows,0,3);
+                        mtl.set_bytes(enc,&AP,sizeof(AP),4);
+                        mtl.disp_tg(enc,MTLSizeMake(1u,256u,cur_M),MTLSizeMake(64u,2u,1u));
+                        ready318=true;
+                    }
+                    if(query318)mtl.set_pso(enc,PSO_read318_8_1);
+                    else if(direct102)mtl.set_pso(enc,PSO_q101_2_1_8_2_0);
+                    else mtl.set_pso(enc,qfast?PSO_q94_2_1_8_2_0_0:PSO_qa_2_1);
+                    mtl.set_buf(enc,b_q,0,0);
+                    mtl.set_buf(enc,win_buf,0,1);
+                    mtl.set_buf(enc,query318?packed_rows:shared_comp_kv,0,2);
+                    mtl.set_buf(enc,b_idx_topk,0,3);
+                    mtl.set_buf(enc,b_tree_comp_kv,shared_alt_comp_off,4);
+                    mtl.set_buf(enc,b_idx_scores,0,5);
+                    mtl.set_bytes(enc,&AP,sizeof(AP),6);
+                    if(direct102)mtl.disp_tg(enc,MTLSizeMake((count+31u)/32u,8u,cur_M),MTLSizeMake(64u,1,1));
+                    else mtl.disp_tg(enc,MTLSizeMake(qfast?20u:count/16,8,cur_M),MTLSizeMake(qfast?64u:32u,1,1));
+                    membar(mtl,enc);
+                    mtl.set_pso(enc,PSO_tile_softmax);
+                    mtl.set_buf(enc,b_idx_scores,0,0);
+                    mtl.set_buf(enc,L.attn_sink,0,1);
+                    mtl.set_bytes(enc,&AP,sizeof(AP),2);
+                    mtl.disp_tg(enc,MTLSizeMake(64,cur_M,1),MTLSizeMake(32,1,1));
+                    membar(mtl,enc);
+                    if(pack318)mtl.set_pso(enc,vnarrow?PSO_few318_8_1:PSO_many318_8_1);
+                    else if(direct102)mtl.set_pso(enc,cur_M<=2u?PSO_v101_2_2_2_1_0:PSO_v101_4_2_2_0_0);
+                    else mtl.set_pso(enc,vnarrow?PSO_v94_2_2_5_1_0:PSO_va_4_2);
+                    mtl.set_buf(enc,b_idx_scores,0,0);
+                    mtl.set_buf(enc,win_buf,0,1);
+                    mtl.set_buf(enc,pack318?packed_rows:shared_comp_kv,0,2);
+                    mtl.set_buf(enc,b_idx_topk,0,3);
+                    mtl.set_buf(enc,b_tree_comp_kv,shared_alt_comp_off,4);
+                    mtl.set_buf(enc,freqs,0,5);
+                    mtl.set_buf(enc,b_attn_o,base*64*512*2,6);
+                    mtl.set_bytes(enc,&AP,sizeof(AP),7);
+                    if(direct102)mtl.disp_tg(enc,cur_M<=2u?MTLSizeMake(4,32,cur_M):MTLSizeMake(32,2,cur_M),MTLSizeMake(256,1,1));
+                    else mtl.disp_tg(enc,vnarrow?MTLSizeMake(4,32,cur_M):MTLSizeMake(32,2,cur_M),MTLSizeMake(256,1,1));
+                    membar(mtl,enc);
+                }
+                if(use_tiles && !(mtl.ordered && cur_start_pos+1u<boundary)){
+                    // All rows are complete.
+                } else if (is_tree || cur_M <= 7 || topk_comp == 0u || mtl.ordered) {
+                    AttnParams AP{cur_M, 64, 512, 128, comp_len, topk_comp, cur_start_pos, uint32_t(use_linear_win), win_base, 1.0f / std::sqrt(512.0f), tree_trunk, leaf_depth, shared_alt_comp_pos};
+                    if(use_tiles)AP.stop_at=boundary;
+                    if(direct102)AP.win_base_pos=ratio;
+                    const bool short44=direct_ring && topk_comp==0u && cur_M<=12u;
+                    const bool full44=short44 && cur_start_pos>=127u;
+                    if(direct102)mtl.set_pso(enc,cur_start_pos>=127u?PSO_partial100_2_2_1_0_0:PSO_partial100_4_0_0_0_0);
+                    else mtl.set_pso(enc,short44?(full44?PSO_short44_2_0_1_1:PSO_short44_4_0_0_0):PSO_csa2_sparse_attn_decode_v4);
+                    mtl.set_buf(enc, b_q, 0, 0);
+                    mtl.set_buf(enc, win_buf, 0, 1);
+                    mtl.set_buf(enc, shared_comp_kv, 0, 2);
+                    mtl.set_buf(enc, b_idx_topk, 0, 3);
+                    mtl.set_buf(enc, L.attn_sink, 0, 4);
+                    mtl.set_buf(enc, freqs, 0, 5);
+                    mtl.set_buf(enc,b_attn_o,base*64*512*2,6);
+                    mtl.set_bytes(enc, &AP, sizeof(AP), 7);
+                    mtl.set_buf(enc, b_tree_comp_kv, shared_alt_comp_off, 8);
+                    mtl.disp_tg(enc, MTLSizeMake(64, cur_M, 1), MTLSizeMake(256, 1, 1));
+                    membar(mtl, enc);
+                } else {
+                    uint32_t stride_k = ((128u + topk_comp + 63u) / 64u) * 64u;
+                    uint32_t k_blks = stride_k / 64u;
+                    bool use_csa2_v13 = (size_t(cfg.max_seq_len) * 4u >= size_t(64u) * stride_k * 2u);
+                    if (use_csa2_v13) {
+                        Csa2MmaParams CP{cur_M, 64, 512, 128, comp_len, topk_comp, cur_start_pos, uint32_t(use_linear_win), 0u, stride_k, win_base, 1.0f / std::sqrt(512.0f)};
+                        mtl.set_pso(enc, PSO_csa2_qk_64x64_mpp_v13);
+                        mtl.set_buf(enc, b_q, 0, 0);
+                        mtl.set_buf(enc, win_buf, 0, 1);
+                        mtl.set_buf(enc, shared_comp_kv, 0, 2);
+                        mtl.set_buf(enc, b_idx_topk, 0, 3);
+                        mtl.set_buf(enc, b_idx_scores, 0, 4);
+                        mtl.set_bytes(enc, &CP, sizeof(CP), 5);
+                        mtl.disp_tg(enc, MTLSizeMake(k_blks, cur_M, 1), MTLSizeMake(128, 1, 1));
+                        membar(mtl, enc);
+
+                        mtl.set_pso(enc, PSO_csa2_softmax_64_v13);
+                        mtl.set_buf(enc, b_idx_scores, 0, 0);
+                        mtl.set_buf(enc, L.attn_sink, 0, 1);
+                        mtl.set_bytes(enc, &CP, sizeof(CP), 2);
+                        mtl.disp_tg(enc, MTLSizeMake(64, cur_M, 1), MTLSizeMake(32, 1, 1));
+                        membar(mtl, enc);
+
+                        mtl.set_pso(enc, PSO_csa2_pv_64x64_mpp_v13);
+                        mtl.set_buf(enc, b_idx_scores, 0, 0);
+                        mtl.set_buf(enc, win_buf, 0, 1);
+                        mtl.set_buf(enc, shared_comp_kv, 0, 2);
+                        mtl.set_buf(enc, b_idx_topk, 0, 3);
+                        mtl.set_buf(enc, freqs, 0, 4);
+                        mtl.set_buf(enc,b_attn_o,base*64*512*2,5);
+                        mtl.set_bytes(enc, &CP, sizeof(CP), 6);
+                        mtl.disp_tg(enc, MTLSizeMake(8, cur_M, 1), MTLSizeMake(128, 1, 1));
+                        membar(mtl, enc);
+                    } else {
+                        for (uint32_t hh = 0; hh < 64; hh += 32) {
+                            Csa2MmaParams CP{cur_M, 64, 512, 128, comp_len, topk_comp, cur_start_pos, uint32_t(use_linear_win), hh, stride_k, win_base, 1.0f / std::sqrt(512.0f)};
+                            mtl.set_pso(enc, PSO_csa2_qk_32x64_mma);
+                            mtl.set_buf(enc, b_q, 0, 0);
+                            mtl.set_buf(enc, win_buf, 0, 1);
+                            mtl.set_buf(enc, shared_comp_kv, 0, 2);
+                            mtl.set_buf(enc, b_idx_topk, 0, 3);
+                            mtl.set_buf(enc, b_moe_sorted_out, 0, 4);
+                            mtl.set_bytes(enc, &CP, sizeof(CP), 5);
+                            mtl.disp_tg(enc, MTLSizeMake(k_blks, cur_M, 1), MTLSizeMake(128, 1, 1));
+                            membar(mtl, enc);
+
+                            mtl.set_pso(enc, PSO_csa2_softmax_32);
+                            mtl.set_buf(enc, b_moe_sorted_out, 0, 0);
+                            mtl.set_buf(enc, L.attn_sink, 0, 1);
+                            mtl.set_bytes(enc, &CP, sizeof(CP), 2);
+                            mtl.disp_tg(enc, MTLSizeMake(32, cur_M, 1), MTLSizeMake(32, 1, 1));
+                            membar(mtl, enc);
+
+                            mtl.set_pso(enc, PSO_csa2_pv_32x64_mma);
+                            mtl.set_buf(enc, b_moe_sorted_out, 0, 0);
+                            mtl.set_buf(enc, win_buf, 0, 1);
+                            mtl.set_buf(enc, shared_comp_kv, 0, 2);
+                            mtl.set_buf(enc, b_idx_topk, 0, 3);
+                            mtl.set_buf(enc, freqs, 0, 4);
+                            mtl.set_buf(enc,b_attn_o,base*64*512*2,5);
+                            mtl.set_bytes(enc, &CP, sizeof(CP), 6);
+                            mtl.disp_tg(enc, MTLSizeMake(8, cur_M, 1), MTLSizeMake(128, 1, 1));
+                            membar(mtl, enc);
+                        }
+                    }
+                }
+            }
+
+                membar(mtl,enc);
+            }
+            encode_wo_a(mtl, enc, b_attn_o, L.wo_a, b_wo_a, cur_M);
+            membar(mtl, enc);
+            encode_fp8_linear(mtl, enc, b_wo_a, L.wo_b, b_sub_out, cur_M);
+            membar(mtl, enc);
+
+            // MEGA-FUSED hc_post_residual + hc_ffn_rms + hc_pre_rmsnorm(ffn_norm) in ONE kernel!
+            {
+                NormParams NP{cur_M, 5120, 1e-20f};
+                if(cur_M<=12u){
+                    encode_residual_strips(mtl,enc,cur_h,b_post,b_comb,nxt_pre,L.ffn_norm,
+                                            nxt_h,b_inv_rms,b_x,b_attn_o,cur_M,b_sub_out);
+                }else{
+                    mtl.set_pso(enc, PSO_hc_post_rms_pre_norm);
+                    mtl.set_buf(enc, b_sub_out, 0, 0); mtl.set_buf(enc, cur_h, 0, 1);
+                    mtl.set_buf(enc, b_post, 0, 2); mtl.set_buf(enc, b_comb, 0, 3);
+                    mtl.set_buf(enc, nxt_pre, 0, 4); mtl.set_buf(enc, L.ffn_norm, 0, 5);
+                    mtl.set_buf(enc, nxt_h, 0, 6); mtl.set_buf(enc, b_inv_rms, 0, 7);
+                    mtl.set_buf(enc, b_x, 0, 8); mtl.set_bytes(enc, &NP, sizeof(NP), 9);
+                    mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
+                }
+                membar(mtl, enc);
+            }
+            std::swap(cur_h, nxt_h);
+            std::swap(cur_pre, nxt_pre);
+
+            bool fused_moe_hc = ((cur_M >= 2u || mtl.ordered) && cur_M <= 12u);
+            encode_moe_ffn_concurrent(*this, enc, L, cur_h, nxt_pre, b_post, b_comb, b_x, b_sub_out, cur_M, true, fused_moe_hc, has_img_in_chunk);
+            membar(mtl, enc);
+
+            // Can we fuse FFN hc_post + NEXT layer's hc_attn_rms + hc_pre_rmsnorm(attn_norm)?
+            bool fuse_next = (i + 1 < cfg.num_layers)
+                          && (layers[i + 1].engram_slot < 0)
+                          && !(i + 1 == 20 && do_ced_skip)
+                          && !(has_mtp && (i + 1 >= cfg.num_layers-3));
+            if (fuse_next) {
+                if (fused_moe_hc) {
+                    MoeHcFusedParams FP{cur_M, 5120, L.topk_experts, 1e-20f};
+                    if(cur_M<=12u){
+                        encode_residual_strips(mtl,enc,cur_h,b_post,b_comb,nxt_pre,layers[i + 1].attn_norm,
+                                                nxt_h,b_inv_rms,b_x,b_attn_o,cur_M,b_sh_out,b_moe_sorted_out,L.topk_experts);
+                    }else{
+                        mtl.set_pso(enc,mtl.fast_rms && L.topk_experts==6 ? PSO_rs_fused_k6 :
+                                    (mtl.fast_rms && L.topk_experts==3 ? PSO_rs_fused_k3 :
+                                     PSO_moe_reduce_hc_post_rms_pre_norm));
+                        mtl.set_buf(enc, b_moe_sorted_out, 0, 0); mtl.set_buf(enc, b_sh_out, 0, 1);
+                        mtl.set_buf(enc, cur_h, 0, 2); mtl.set_buf(enc, b_post, 0, 3);
+                        mtl.set_buf(enc, b_comb, 0, 4); mtl.set_buf(enc, nxt_pre, 0, 5);
+                        [enc setBuffer:layers[i + 1].attn_norm offset:0 atIndex:6]; mtl.set_buf(enc, nxt_h, 0, 7);
+                        mtl.set_buf(enc, b_inv_rms, 0, 8); mtl.set_buf(enc, b_x, 0, 9);
+                        mtl.set_bytes(enc, &FP, sizeof(FP), 10);
+                        mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
+                    }
+                } else {
+                    NormParams NP{cur_M, 5120, 1e-20f};
+                    if(cur_M<=12u){
+                        encode_residual_strips(mtl,enc,cur_h,b_post,b_comb,nxt_pre,layers[i + 1].attn_norm,
+                                                nxt_h,b_inv_rms,b_x,b_attn_o,cur_M,b_sub_out);
+                    }else{
+                        mtl.set_pso(enc, PSO_hc_post_rms_pre_norm);
+                        mtl.set_buf(enc, b_sub_out, 0, 0); mtl.set_buf(enc, cur_h, 0, 1);
+                        mtl.set_buf(enc, b_post, 0, 2); mtl.set_buf(enc, b_comb, 0, 3);
+                        mtl.set_buf(enc, nxt_pre, 0, 4); [enc setBuffer:layers[i + 1].attn_norm offset:0 atIndex:5];
+                        mtl.set_buf(enc, nxt_h, 0, 6); mtl.set_buf(enc, b_inv_rms, 0, 7);
+                        mtl.set_buf(enc, b_x, 0, 8); mtl.set_bytes(enc, &NP, sizeof(NP), 9);
+                        mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
+                    }
+                }
+                membar(mtl, enc);
+                pre_already_ready = true;
+            } else {
+                if (fused_moe_hc) {
+                    MoeHcFusedParams FP{cur_M, 5120, L.topk_experts, 0.0f};
+                    mtl.set_pso(enc, PSO_moe_reduce_hc_post_residual);
+                    mtl.set_buf(enc, b_moe_sorted_out, 0, 0); mtl.set_buf(enc, b_sh_out, 0, 1);
+                    mtl.set_buf(enc, cur_h, 0, 2); mtl.set_buf(enc, b_post, 0, 3);
+                    mtl.set_buf(enc, b_comb, 0, 4); mtl.set_buf(enc, nxt_h, 0, 5);
+                    mtl.set_bytes(enc, &FP, sizeof(FP), 6);
+                    mtl.disp_th(enc, MTLSizeMake(5120, cur_M, 1), MTLSizeMake(256, 1, 1));
+                } else {
+                    NormParams NP{cur_M, 5120, 0.0f};
+                    mtl.set_pso(enc, PSO_hc_post_residual);
+                    mtl.set_buf(enc, b_sub_out, 0, 0); mtl.set_buf(enc, cur_h, 0, 1);
+                    mtl.set_buf(enc, b_post, 0, 2); mtl.set_buf(enc, b_comb, 0, 3);
+                    mtl.set_buf(enc, nxt_h, 0, 4); mtl.set_bytes(enc, &NP, sizeof(NP), 5);
+                    mtl.disp_th(enc, MTLSizeMake(5120, cur_M, 1), MTLSizeMake(256, 1, 1));
+                }
+                membar(mtl, enc);
+                pre_already_ready = false;
+            }
+            std::swap(cur_h, nxt_h);
+            std::swap(cur_pre, nxt_pre);
+        }
+
+        if (!ced_encoder_only && has_mtp && seed_mtp_kv) {
+            encode_fp8_linear(mtl, enc, b_main_hidden, mtp_main_proj, b_x, cur_M);
+            membar(mtl, enc);
+            NormParams NP{cur_M, 5120, 1e-20f};
+            mtl.set_pso(enc, PSO_rmsnorm_bf16);
+            mtl.set_buf(enc, b_x, 0, 0); mtl.set_buf(enc, mtp_main_norm, 0, 1);
+            mtl.set_buf(enc, b_mtp_main_x, 0, 2); mtl.set_bytes(enc, &NP, sizeof(NP), 3);
+            mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
+            membar(mtl, enc);
+            for (int s = 0; s < 3; ++s) {
+                encode_fp8_linear(mtl, enc, b_mtp_main_x, mtp_layers[s].wkv, b_kv, cur_M);
+                membar(mtl, enc);
+                uint32_t ws = (cur_M > 128) ? (cur_M - 128) : 0;
+                KvFusedParams KP{cur_M, cur_start_pos, 256, ws, 1e-20f};
+                mtl.set_pso(enc, PSO_kv_norm_rope_win_write);
+                mtl.set_buf(enc, b_kv, 0, 0); [enc setBuffer:mtp_layers[s].kv_norm offset:0 atIndex:1];
+                mtl.set_buf(enc, freqs_swa, 0, 2); mtl.set_buf(enc, b_kv_norm, 0, 3);
+                [enc setBuffer:mtp_kv_caches[s].win_kv offset:0 atIndex:4]; mtl.set_bytes(enc, &KP, sizeof(KP), 5);
+                mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(128, 1, 1));
+                membar(mtl, enc);
+            }
+        }
+
+        if (!ced_encoder_only) {
+            NormParams NP{cur_M, 5120, 1e-20f};
+            mtl.set_pso(enc, PSO_hc_pre_rmsnorm);
+            mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, cur_pre, 0, 1);
+            mtl.set_buf(enc, norm_w, 0, 2); mtl.set_buf(enc, b_x, 0, 3);
+            mtl.set_bytes(enc, &NP, sizeof(NP), 4);
+            mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
+            membar(mtl, enc);
+        }
+
+        // V13: Overlap mtp_main_proj concurrently with bf16_head (and rmsnorm concurrently with reduce_tg_argmax)!
+        bool overlap_mtp_proj = (!ced_encoder_only && has_mtp && !seed_mtp_kv && cur_M <= 12u && cfg.load_lm_head);
+        mtp_main_x_ready = overlap_mtp_proj;
+        failed113=false;
+        scoresIndexed=false;
+        short113=0;
+        if (!ced_encoder_only && cfg.load_lm_head) {
+            uint32_t n_log = (return_all_logits && cur_M <= 12) ? cur_M : 1u;
+            size_t x_off = (return_all_logits && cur_M <= 12) ? 0 : size_t(cur_M - 1) * 5120 * 2;
+            GemmParams P{n_log, 129280, 5120};
+            if (overlap_mtp_proj) {
+                encode_fp8_linear(mtl, enc, b_main_hidden, mtp_main_proj, b_sub_out, cur_M, 0);
+            }
+            if (n_log == 1u && greedy_only) {
+                uint32_t n_tgs = (129280u + 7u) / 8u;
+                mtl.set_pso(enc, PSO_bf16_head_m1_fast_argmax);
+                mtl.set_buf(enc, b_x, x_off, 0); mtl.set_buf(enc, head_w, 0, 1);
+                mtl.set_buf(enc, b_tg_vals, 0, 2); mtl.set_buf(enc, b_tg_idxs, 0, 3);
+                mtl.set_bytes(enc, &P, sizeof(P), 4);
+                mtl.disp_tg(enc, MTLSizeMake(n_tgs, 1, 1), MTLSizeMake(128, 1, 1));
+                membar(mtl, enc);
+
+                mtl.set_pso(enc, PSO_reduce_tg_argmax);
+                mtl.set_buf(enc, b_tg_vals, 0, 0); mtl.set_buf(enc, b_tg_idxs, 0, 1);
+                mtl.set_buf(enc, b_argmax, 0, 2); mtl.set_bytes(enc, &n_tgs, 4, 3);
+                mtl.disp_tg(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+            } else if (n_log >= 2u && n_log <= 12u && greedy_only) {
+                static const PsoId hfa[13] = {PSO_COUNT, PSO_COUNT, PSO_bf16_head_fast_argmax_m2, PSO_bf16_head_fast_argmax_m3,
+                                              PSO_bf16_head_fast_argmax_m4, PSO_bf16_head_fast_argmax_m5, PSO_bf16_head_fast_argmax_m6,
+                                              PSO_bf16_head_fast_argmax_m7, PSO_bf16_head_fast_argmax_m8, PSO_bf16_head_fast_argmax_m9,
+                                              PSO_bf16_head_fast_argmax_m10, PSO_bf16_head_fast_argmax_m11, PSO_bf16_head_fast_argmax_m12};
+                uint32_t n_tgs = (129280u + 3u) / 4u;
+                mtl.set_pso(enc, hfa[n_log]);
+                mtl.set_buf(enc, b_x, x_off, 0); mtl.set_buf(enc, head_w, 0, 1);
+                mtl.set_buf(enc, b_tg_vals, 0, 2); mtl.set_buf(enc, b_tg_idxs, 0, 3);
+                mtl.set_bytes(enc, &P, sizeof(P), 4);
+                mtl.disp_tg(enc, MTLSizeMake(n_tgs, 1, 1), MTLSizeMake(128, 1, 1));
+                membar(mtl, enc);
+
+                mtl.set_pso(enc, PSO_reduce_tg_argmax_multi);
+                mtl.set_buf(enc, b_tg_vals, 0, 0); mtl.set_buf(enc, b_tg_idxs, 0, 1);
+                mtl.set_buf(enc, b_argmax, 0, 2); mtl.set_bytes(enc, &n_tgs, 4, 3);
+                mtl.disp_tg(enc, MTLSizeMake(n_log, 1, 1), MTLSizeMake(256, 1, 1));
+            } else {
+                static const PsoId hk[13] = {PSO_COUNT, PSO_bf16_head_m1, PSO_bf16_head_m2, PSO_bf16_head_m3, PSO_bf16_head_m4,
+                                             PSO_bf16_head_m5, PSO_bf16_head_m6, PSO_bf16_head_m7, PSO_bf16_head_m8,
+                                             PSO_bf16_head_m9, PSO_bf16_head_m10, PSO_bf16_head_m11, PSO_bf16_head_m12};
+                if(radius113>0.f && mtl.quick_sample && use_head12 && !x_off && n_log==cur_M && n_log>=1 && n_log<=12){
+                    short113=n_log;
+                    scoresIndexed=true;
+                    // The transpose is exact. All intervals are for pruning
+                    // only, and include the low bits of the BF16 weights
+                    // through a conservative bound on the residual norm.
+                    mtl.set_pso(enc,PSO_transpose110);
+                    mtl.set_buf(enc,b_x,0,0);mtl.set_buf(enc,tr113,0,1);
+                    mtl.set_bytes(enc,&n_log,sizeof(n_log),2);
+                    mtl.disp_tg(enc,MTLSizeMake(20,(n_log+7)/8,1),MTLSizeMake(256,1,1));
+                    mtl.barrier(enc);
+                    mtl.set_pso(enc,PsoId(PSO_dot283_1+n_log-1));
+                    mtl.set_buf(enc,tr113,0,0);mtl.set_buf(enc,hi113,0,1);
+                    mtl.set_buf(enc,z113,0,3);
+                    mtl.disp_tg(enc,MTLSizeMake(129280/16,1,1),MTLSizeMake(512,1,1));
+                    mtl.barrier(enc);
+                    mtl.set_pso(enc,PSO_anchor219);
+                    if(scoresIndexed)mtl.set_buf(enc,scoreIndex,0,6);
+                    mtl.set_buf(enc,b_x,0,0);mtl.set_buf(enc,head_w,0,1);
+                    mtl.set_buf(enc,z113,0,2);mtl.set_buf(enc,bound113,0,3);
+                    mtl.set_buf(enc,work113,0,4);mtl.set_bytes(enc,&radius113,4,5);
+                    mtl.disp_tg(enc,MTLSizeMake(n_log,1,1),MTLSizeMake(1024,1,1));
+                    mtl.barrier(enc);
+                    mtl.set_pso(enc,PSO_gather108);
+                    mtl.set_buf(enc,rho113,0,0);mtl.set_buf(enc,z113,0,1);
+                    mtl.set_buf(enc,bound113,0,2);mtl.set_buf(enc,work113,0,3);
+                    mtl.set_buf(enc,ids113,0,4);mtl.set_buf(enc,b_logits,0,5);
+                    mtl.disp_tg(enc,MTLSizeMake(129280/256,n_log,1),MTLSizeMake(256,1,1));
+                    mtl.barrier(enc);
+                    // Only this original BF16 dot product can enter the sampler.
+                    mtl.set_pso(enc,PSO_finish283);
+                    mtl.set_buf(enc,side113,0,7);mtl.set_buf(enc,rho113,0,8);
+                    mtl.set_buf(enc,z113,0,9);
+                    if(scoresIndexed)mtl.set_buf(enc,scoreIndex,0,6);
+                    if(scoresIndexed)mtl.set_buf(enc,bound113,0,5);
+                    mtl.set_buf(enc,b_x,0,0);mtl.set_buf(enc,head_w,0,1);
+                    mtl.set_buf(enc,work113,0,2);mtl.set_buf(enc,ids113,0,3);
+                    mtl.set_buf(enc,b_logits,0,4);
+                    mtl.disp_tg(enc,MTLSizeMake(1024,1,1),MTLSizeMake(128,1,1));
+                }else{
+                    if(use_head12) {
+                        mtl.set_pso(enc,PsoId(PSO_head12_m1_g4+n_log-1u));
+                        mtl.set_buf(enc,head_main[0],0,4);
+                        mtl.set_buf(enc,head_side[0],0,5);
+                    } else mtl.set_pso(enc,hk[n_log]);
+                    mtl.set_buf(enc, b_x, x_off, 0); mtl.set_buf(enc, head_w, 0, 1);
+                    mtl.set_buf(enc, b_logits, 0, 2); mtl.set_bytes(enc, &P, sizeof(P), 3);
+                    mtl.disp_tg(enc, MTLSizeMake((129280 + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1));
+                }
+                if(!scoresIndexed){
+                    membar(mtl, enc);
+
+                    GemmParams AP{n_log, 129280, 1};
+                    mtl.set_pso(enc, PSO_logits_argmax);
+                    mtl.set_buf(enc, b_logits, 0, 0); mtl.set_buf(enc, b_argmax, 0, 1);
+                    mtl.set_bytes(enc, &AP, sizeof(AP), 2);
+                    mtl.disp_tg(enc, MTLSizeMake(n_log, 1, 1), MTLSizeMake(256, 1, 1));
+                }
+            }
+            if (overlap_mtp_proj) {
+                NormParams NP{cur_M, 5120, 1e-20f};
+                mtl.set_pso(enc, PSO_rmsnorm_bf16);
+                mtl.set_buf(enc, b_sub_out, 0, 0); mtl.set_buf(enc, mtp_main_norm, 0, 1);
+                mtl.set_buf(enc, b_mtp_main_x, 0, 2); mtl.set_bytes(enc, &NP, sizeof(NP), 3);
+                mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+        }
+
+        [enc endEncoding];
+        if(!mtp_main_x_ready || !spare.hidden || !spare.mtp_x) std::abort();
+        auto blit=[cb blitCommandEncoder];
+        [blit copyFromBuffer:b_main_hidden sourceOffset:split*15360u*2u
+                    toBuffer:spare.hidden destinationOffset:0 size:(M-split)*15360u*2u];
+        [blit copyFromBuffer:b_mtp_main_x sourceOffset:split*5120u*2u
+                    toBuffer:spare.mtp_x destinationOffset:0 size:(M-split)*5120u*2u];
+        [blit endEncoding];
+        spare.projected=true;
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (eng_grp) dispatch_group_wait(eng_grp, DISPATCH_TIME_FOREVER);
+        probe_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime)*1e3;
+        if (cb.status!=MTLCommandBufferStatusCompleted) std::abort();
+        if(short113 && cb.status!=MTLCommandBufferStatusCompleted){
+            std::fprintf(stderr,"Metal interval search failed. %s\n",cb.error.localizedDescription.UTF8String);
+            failed113=true;
+            short113=0;
+            mtl.ordered=false;
+            return -1;
+        }
+        if(scoresIndexed && short113){
+            auto list=static_cast<ScoreIndex*>(scoreIndex.contents);
+            auto out=static_cast<int32_t*>(b_argmax.contents);
+            auto logits=static_cast<const float*>(b_logits.contents);
+            for(uint32_t r=0;r<short113;r++)out[r]=list[r].prepare(logits+size_t(r)*129280u);
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        mtl.ordered=false;
+        if (gpu_ms_out) *gpu_ms_out = ms;
+        if (!ced_encoder_only && cfg.load_lm_head) {
+            uint32_t idx = (return_all_logits && cur_M <= 12) ? (cur_M - 1) : 0;
+            return ((int32_t*)[b_argmax contents])[idx];
+        }
+        return 0;
+    }
+}
+
 
 } // namespace ds41

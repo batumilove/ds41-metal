@@ -3026,6 +3026,7 @@ int main(int argc, char** argv) {
                             "  --kv-cold-after-s <N>  Idle seconds before a warm entry moves to cold (default: 14400)\n"
                             "  --num-layers <N>       Override layer count (default: 40)\n"
                             "  --no-mtp               Disable DSpark MTP speculative decoding\n"
+                            "  --dual-decode          Allocate the verified two-stream target primitive (scheduler remains serial)\n"
                             "  --no-prefill-yield      Disable time sharing of text prefill and decode\n"
                             "  --no-ced               Disable CED prefill skip\n"
                             "  --bench                Run built-in benchmark mode\n");
@@ -3052,6 +3053,7 @@ int main(int argc, char** argv) {
             else if (a == "--kv-cold-direct-mb" && i + 1 < argc) cfg.kv_cold_direct_bytes = uint64_t(std::max(0, std::atoi(argv[++i]))) << 20;
             else if (a == "--kv-cold-after-s" && i + 1 < argc) cfg.kv_cold_after_s = uint32_t(std::max(0, std::atoi(argv[++i])));
             else if (a == "--no-mtp") { use_mtp = false; cfg.load_mtp = false; }
+            else if (a == "--dual-decode") cfg.dual_decode = true;
             else if (a == "--no-prefill-yield") cfg.yield_prefill = false;
             else if (a == "--no-ced") cfg.ced_prefill = false;
             else if (a == "--model-alias" && i + 1 < argc) model_aliases.push_back(argv[++i]);
@@ -3193,9 +3195,9 @@ int main(int argc, char** argv) {
         kv_sa.sa_flags = 0;
         ::sigaction(SIGTERM, &kv_sa, nullptr);
         ::sigaction(SIGINT, &kv_sa, nullptr);
-        std::printf("ds41-metal server ready on http://%s:%d (layers=%d, mtp=%d, ced=%d, max_seq=%u, auth=%d)\n",
+        std::printf("ds41-metal server ready on http://%s:%d (layers=%d, mtp=%d, ced=%d, max_seq=%u, auth=%d, dual_primitive=%d, dual_scheduler=serial)\n",
                     host.c_str(), port, cfg.num_layers, int(eng.has_mtp && use_mtp), int(cfg.ced_prefill),
-                    cfg.max_seq_len, int(!api_key.empty()));
+                    cfg.max_seq_len, int(!api_key.empty()), int(cfg.dual_decode && eng.second_topk && eng.second_rows));
         std::fflush(stdout);
 
         std::signal(SIGPIPE, SIG_IGN);

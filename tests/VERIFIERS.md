@@ -109,6 +109,10 @@ across two chunks survives a switch to a different image. It does not run
 the vision encoder. The private API test uses actual PNGs.
 
 The four-layer draft tests relocate inputs to the available residuals.
+For rollback, the generated verifier checks the compression ratio at each
+slot. The layer 20 fixture occupies slot 2 and writes complete rows. It
+has no unfinished pair to restore on an odd rejection. The layer 2 and
+layer 14 fixtures both restore their pending pair.
 Only the 40-layer runs use the production layer positions. The dual and
 duplex drivers generate test-only engine code. They exclude HTTP, tree
 decisions, disk and shared-prefix work. Their throughput ratios describe

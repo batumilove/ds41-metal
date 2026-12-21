@@ -51,6 +51,15 @@ s = s[:a]+'''        int physical = i;
 s = once(s,'bool overlap_l14 = (cfg.num_layers > 14);',
          'bool overlap_l14 = (cfg.num_layers > 14 || cfg.test_layout == 14);')
 s = once(s,'if (i == 14 && overlap_l14)', 'if (layers[i].layer_id == 14 && overlap_l14)')
+# The synthetic stack can put the ratio-one layer 20 in slot 2. The
+# normal rollback table assumes slot 2 has a partially filled pair.
+# Mirror the save path, which only snapshots ratio-two KV sources.
+marker = '''        if (r2_layers[r] >= cfg.num_layers) continue;
+        const float* sk ='''
+s = once(s,marker,'''        if (r2_layers[r] >= cfg.num_layers) continue;
+        const auto& source = layers[r2_layers[r]];
+        if (!source.is_kv_source || source.compress_ratio != 2) continue;
+        const float* sk =''')
 if drafts:
     # The four-layer diagnostic observes the last three available residuals.
     # At 40 layers these are 37, 38 and 39, exactly as in the serving path.

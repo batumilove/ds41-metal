@@ -1,6 +1,10 @@
 """Check coverage, accounting and corruption handling without a GPU or model."""
 import importlib.util
 from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -24,6 +28,71 @@ class Diagnostics(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name)/'trial.log'
+
+    def test_rollback_on_relocated_sources(self):
+        """Exercise the emitted rollback logic with ordinary CPU buffers."""
+        here = Path(__file__).resolve().parent
+        root = self.path.parent
+        (root/'src').symlink_to(here.parent/'src', target_is_directory=True)
+        script = root/'tests/two_stream/generate.py'
+        script.parent.mkdir(parents=True)
+        shutil.copyfile(here/'two_stream/generate.py', script)
+        subprocess.run([sys.executable, '-B', script, '--drafts'], check=True)
+        engine = (root/'build/duplex/engine.mm').read_text()
+        a = engine.index('void DS41Engine::rollback_r2_tail(')
+        b = engine.index('void DS41Engine::commit_tree_alt(', a)
+        # Replace the four Objective-C buffer accessors only. A complete
+        # row has no partial-pair storage, so touching it fails the test.
+        body, n = re.subn(r'\[([^\n;]+?) contents\]', r'\1.data()', engine[a:b])
+        self.assertEqual(n, 4)
+        harness = r'''
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+struct Cell {
+    bool valid = false;
+    std::array<float,512> values{};
+    float *data() { assert(valid); return values.data(); }
+};
+struct DS41Engine {
+    struct { int num_layers = 4; } cfg;
+    struct { bool is_kv_source = false; int compress_ratio = 0; } layers[40];
+    struct { Cell comp_kv_st, comp_sc_st; } kv_caches[40];
+    std::array<std::array<float,12*512>,3> b_r2_snap_kv{}, b_r2_snap_gt{};
+    void rollback_r2_tail(uint32_t,bool);
+};
+''' + body + r'''
+int main() {
+    DS41Engine e;
+    e.layers[2] = {true,1};
+    e.rollback_r2_tail(3,true);
+    for (int slot : {2,8,14}) {
+        const int idx = slot==2 ? 0 : slot==8 ? 1 : 2;
+        e.cfg.num_layers = slot==2 ? 4 : 40;
+        e.layers[slot] = {true,2};
+        auto &c = e.kv_caches[slot];
+        c.comp_kv_st.valid = c.comp_sc_st.valid = true;
+        for (unsigned k=0;k<12*512;k++) {
+            e.b_r2_snap_kv[idx][k]=float(1+k);
+            e.b_r2_snap_gt[idx][k]=-float(1+k);
+        }
+        e.rollback_r2_tail(3,false);
+        e.rollback_r2_tail(12,true);
+        assert(c.comp_kv_st.values[0]==0 && c.comp_sc_st.values[0]==0);
+        for (unsigned row=0;row<12;row++) {
+            e.rollback_r2_tail(row,true);
+            for(unsigned k=0;k<512;k++) {
+                assert(c.comp_kv_st.values[k]==float(1+row*512+k));
+                assert(c.comp_sc_st.values[k]==-float(1+row*512+k));
+            }
+        }
+    }
+}'''
+        exe = root/'check'
+        subprocess.run(['clang++','-std=c++20','-x','c++','-','-o',exe],
+                       input=harness, text=True, check=True)
+        subprocess.run([exe], check=True, cwd=root)
 
     def validate(self, reader, lines, corruptions):
         good = '\n'.join(lines)+'\n'

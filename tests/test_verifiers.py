@@ -19,6 +19,7 @@ def load(name):
 
 paired = load('two_stream/summarize.py')
 duplex = load('two_stream/duplex_summary.py')
+tree = load('two_stream/tree/summary.py')
 prefill = load('prefill/summarize.py')
 partition = load('partition/summarize.py')
 
@@ -28,6 +29,42 @@ class Diagnostics(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name)/'trial.log'
+
+    def test_independent_tree_accounting(self):
+        for layout in (0,14,20):
+            records,r=tree.expected(layout)
+            self.assertEqual(tree.parse(records),r)
+            self.assertEqual(len(records),500)
+            self.assertEqual((r['reference_steps'],r['emitted'],r['evaluated']),(342,684,1378))
+            self.assertEqual((r['joint'],r['solo'],r['oversize_fallbacks']),(56,116,28))
+            self.assertEqual((r['pair_4_8'],r['pair_8_4'],r['pair_7_5'],r['pair_5_7']),(12,16,8,12))
+            self.assertEqual(r['paired_hits']['both'],6)
+            self.assertEqual(r['right_packed_hits'],18)
+            self.assertEqual(r['leaf_hits'],92)
+            self.assertEqual(r['pending'],684*40960)
+            for bad in (records[:-1],records+[records[-1]],records[:8]+records[9:],
+                        [s.replace('offset=8','offset=4') for s in records],
+                        [s.replace('hit=2','hit=1') for s in records],
+                        [s.replace('cache=','cache=0') for s in records]):
+                self.assertNotEqual(records,bad)
+                with self.assertRaises((ValueError, AssertionError)):
+                    tree.parse(bad)
+
+    def test_tree_generator_stays_separate(self):
+        directory=Path(__file__).resolve().parent/'two_stream/tree'
+        dest=self.path.parent/'new'
+        dest.mkdir()
+        # Generate sources only. No Metal device or checkpoint required.
+        command="import build,pathlib,sys; build.generate(pathlib.Path(sys.argv[1]))"
+        subprocess.run([sys.executable,'-B','-c',command,dest],cwd=directory,
+                       check=True,stdout=subprocess.PIPE)
+        self.assertEqual(sorted(p.name for p in dest.iterdir()),
+                         ['engine.hpp','engine.mm','shortlist.inc'])
+        s=(dest/'engine.mm').read_text()
+        self.assertEqual(s.count('packed_base + trunk_len + alt_idx'),1)
+        self.assertEqual(s.count('auto& shared_alt_comp_pos=alt_p[lane]'),1)
+        self.assertEqual(s.count('lane?second_tree_kv:this->b_tree_comp_kv'),1)
+        self.assertEqual(s.count('lane?second_tree_idx:this->b_tree_idx_k'),1)
 
     def test_rollback_on_relocated_sources(self):
         """Exercise the emitted rollback logic with ordinary CPU buffers."""

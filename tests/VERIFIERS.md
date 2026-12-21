@@ -118,3 +118,44 @@ duplex drivers generate test-only engine code. They exclude HTTP, tree
 decisions, disk and shared-prefix work. Their throughput ratios describe
 those experiments only. The fresh-generation protocol measures the
 unmodified HTTP server separately and counts all attempts.
+
+## Alternate branches and uneven batches
+
+The separate four-layer [tree verifier](two_stream/tree/verify.mm) compares
+single-token decoding, serial speculative verification and two concurrent
+requests sharing one target pass. It has its own build directory. It
+leaves the normal server, dual and duplex builds alone. The driver reads the
+model directly. Run only with capacity available for a four-layer test,
+using a private directory and no competing inference.
+
+```sh
+set -euC
+umask 077
+trial=$(mktemp -d)
+python3 -B tests/two_stream/tree/build.py "$trial/bin"
+python3 -B tests/two_stream/tree/summary.py test
+for layout in 0 14 20
+do
+    "$trial/bin/verify" "$WEIGHTS" "$layout" >"$trial/$layout.log" 2>&1
+done
+python3 -B tests/two_stream/tree/summary.py "$trial/0.log" "$trial/14.log" "$trial/20.log"
+```
+
+Each stack contains layers 0 and 1. The three choices add layers 2 and 3,
+14 and 15, or 20 and 24. The last group exercises an uncompressed source
+followed by a different indexer. The history before a 256-token suffix is
+synthetic. The two lanes use distinct histories, and unused compressed
+rows have different sentinels between test paths. The last pair of inputs
+starts near the 262,144-token limit.
+
+The driver compares seven-slot draft predictions between the two speculative
+paths, then deliberately sets up both hits and misses using the single-token
+control. Each lane may use up to eight rows. A combined width above 12
+runs the two complete plans separately. Both branches can win on the same
+step, at different depths and with different key/value compression parity.
+Both execution orders must agree. The verifier checks the committed target
+scores and hidden state, sampling state, pending draft inputs, window and
+compressed cache rows, index keys, pending half-pairs and token history.
+The summary independently reconstructs all steps and offsets. Only complete
+logs count. The controlled proposals and synchronous readbacks make these
+correctness checks unsuitable for speed or answer-quality comparisons.

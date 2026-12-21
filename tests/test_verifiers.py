@@ -20,6 +20,7 @@ def load(name):
 paired = load('two_stream/summarize.py')
 duplex = load('two_stream/duplex_summary.py')
 tree = load('two_stream/tree/summary.py')
+query = load('two_stream/query/report.py')
 prefill = load('prefill/summarize.py')
 partition = load('partition/summarize.py')
 
@@ -49,6 +50,51 @@ class Diagnostics(unittest.TestCase):
                 self.assertNotEqual(records,bad)
                 with self.assertRaises((ValueError, AssertionError)):
                     tree.parse(bad)
+
+    def test_query_plan(self):
+        directory=Path(__file__).resolve().parent/'two_stream/query'
+        binary=self.path.parent/'check'
+        subprocess.run(['c++','-std=c++20','-O2','-Wall','-Wextra','-Werror',
+                        directory/'test_plan.cpp','-o',binary],check=True)
+        output=subprocess.check_output([binary],text=True)
+        self.assertEqual(output.strip(),'rotation plans 42048 invalid cases 218468')
+
+    def test_query_log(self):
+        query.test()
+
+    def test_query_generator(self):
+        directory=Path(__file__).resolve().parent/'two_stream/query'
+        root=self.path.parent
+        code="""from pathlib import Path
+from prepare import generate, sources
+from join import joined
+root=Path(__import__('sys').argv[1])
+(root/'base').mkdir()
+generate(root/'base')
+for driver in ('tree', 'measure'):
+    sources(root/driver, driver)
+    try:
+        sources(root/driver, driver)
+    except FileExistsError:
+        continue
+    raise AssertionError('Overwrote existing experiment')
+"""
+        subprocess.run([sys.executable,'-B','-c',code,root],cwd=directory,
+                       check=True,stdout=subprocess.PIPE)
+        base=(root/'base/engine.mm').read_text()
+        tree_src=(root/'tree/engine.mm').read_text()
+        self.assertEqual(tree_src,(root/'measure/engine.mm').read_text())
+        for name in ('engine.hpp','fixture.hpp','state.inc','shortlist.inc','query_plan.hpp'):
+            self.assertEqual((root/'tree'/name).read_bytes(),(root/'measure'/name).read_bytes())
+        self.assertEqual((root/'tree/verify.mm').read_bytes(),(directory.parent/'tree/verify.mm').read_bytes())
+        self.assertEqual((root/'measure/verify.mm').read_bytes(),(directory/'measure.mm').read_bytes())
+        def serial(s):
+            return s[s.index('int32_t DS41Engine::forward('):s.index('int32_t DS41Engine::paired(')]
+        self.assertEqual(serial(base),serial(tree_src))
+        self.assertEqual(tree_src.count('join_query ? base*32768u*2u : 0'),5)
+        self.assertEqual(tree_src.count('join_query ? base*1280u*2u : 0'),1)
+        self.assertEqual(tree_src.count('L.compress_ratio ? packed_comp : packed_swa'),1)
+        self.assertEqual(tree_src.count('if (projections!=unsigned(join_query))'),1)
 
     def test_tree_generator_stays_separate(self):
         directory=Path(__file__).resolve().parent/'two_stream/tree'

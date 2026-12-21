@@ -159,3 +159,51 @@ compressed cache rows, index keys, pending half-pairs and token history.
 The summary independently reconstructs all steps and offsets. Only complete
 logs count. The controlled proposals and synchronous readbacks make these
 correctness checks unsuitable for speed or answer-quality comparisons.
+
+## Sharing query projection between two requests
+
+The [shared query test](two_stream/query/join.py) runs one normalization
+and one query matrix projection per layer. Each lane retains its own
+attention, index, cache, window and branch state. Before dispatch, a blit
+copies the original rotation rows for each lane. Alternate leaves use the
+row at their branch position. Two 3,072-byte buffers hold those rows. The
+unchanged ordered kernels read the combined rows. The serial engine and
+the HTTP server have no shared query option.
+
+The CPU tests cover valid splits and branches, out-of-range positions,
+incomplete or inconsistent timing logs, and isolation from the serial
+forward pass. To reproduce both private builds on macOS, run from the
+repository root with an empty output directory. The model runs need
+enough free memory for a separate four-layer engine and a quiet GPU.
+
+```sh
+set -euC
+umask 077
+trial=$(mktemp -d)
+python3 -B tests/test_verifiers.py
+for kind in tree measure
+do
+    python3 -B tests/two_stream/query/prepare.py "$kind" "$trial/$kind"
+    for layout in 0 14 20
+    do
+        "$trial/$kind/verify" "$WEIGHTS" "$layout" >"$trial/$kind/$layout.log" 2>&1
+    done
+done
+python3 -B tests/two_stream/tree/summary.py "$trial/tree/"*.log
+python3 -B tests/two_stream/query/report.py "$trial/measure/"*.log
+```
+
+The first build uses the alternate-branch verifier. The second uses
+eight pairs of synthetic histories, 15 width pairs per history, and both
+orders for the two paired methods. Every group starts with an independent
+serial control. Each paired method must match all hidden states, all
+129,280 scores per row, and a final serial step on each lane. Timing
+includes packing and the final command buffer wait. State initialization,
+readback comparisons and the serial sentinel are outside timing.
+
+The comparison between paired methods uses the geometric mean of elapsed
+time ratios and resamples complete layout and history groups. The serial
+comparison is descriptive because the serial control always runs first.
+These data measure prescribed target steps on four layers. Scheduling,
+draft generation, real traffic and full-model throughput require separate
+tests.

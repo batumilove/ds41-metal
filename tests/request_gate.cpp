@@ -132,6 +132,71 @@ static void pressure() {
     assert(!gate.status().hold && gate.status().admit==2 && !gate.status().samples);
 }
 
+// Keep a full queue while tools finish and a client submits new work. Requests
+// reaching the gate without fleet admission enabled may exceed two in number.
+// At most two contexts can be active or suspended at once. Control enrollment
+// order separately from OS wakeup order. Cancellation must not strand the owner.
+static void backlog(unsigned depth, unsigned drop, bool eligible_front, bool sliced) {
+    assert(depth >= 4 && drop > 0 && drop < depth);
+    Gate gate(12s,120s,0ms);
+    Ticket owner(true,true,false);
+    assert(gate.acquire(owner));
+    std::atomic<bool> cancelled{false};
+    std::vector<std::thread> clients;
+    std::vector<unsigned> served;
+    auto join = [&](unsigned k) {
+        clients.emplace_back([&,k] {
+            Ticket t(true, k != 0 || eligible_front, false);
+            bool ok = gate.acquire(t,[&] {return k == drop && cancelled.load();});
+            if (k == drop) {
+                assert(!ok && !t.refused);
+                return;
+            }
+            assert(ok);
+            auto st = gate.status();
+            assert(st.active == 1 && st.paused == unsigned(t.paired));
+            assert(!gate.try_lock());
+            served.push_back(k);
+            gate.release(t);
+        });
+    };
+    for (unsigned k=0; k<depth; ++k) {
+        join(k);
+        queued(gate,k+1);
+    }
+    assert(gate.status().urgent == depth && gate.status().admit == 0);
+    Ticket managed(true,true,true);
+    assert(!gate.acquire(managed) && managed.refused);
+    cancelled = true;
+    queued(gate,depth-1);
+    assert(gate.status().cancelled == 1 && gate.can_offer(owner) == eligible_front);
+    if (!eligible_front) assert(!gate.offer(owner));
+    bool share = sliced && eligible_front;
+    if (share) {
+        assert(gate.offer(owner) && served.size() == 1 && served[0] == 0);
+        assert(!owner.paired && gate.status().paused == 0);
+    }
+    // A returning tool does not retain the position of the first call.
+    // Replenish the queue, including an ordinary retry behind older streams.
+    for (unsigned k=depth; k<2*depth; ++k) {
+        join(k);
+        queued(gate,share ? depth-1 : k);
+        if (share) assert(gate.offer(owner));
+    }
+    gate.release(owner);
+    for (auto& c : clients) c.join();
+    std::vector<unsigned> expected;
+    for (unsigned k=0; k<2*depth; ++k) if (k != drop) expected.push_back(k);
+    assert(served == expected);
+    auto st = gate.status();
+    assert(!st.active && !st.paused && !st.queued && st.admit == 2);
+    assert(st.finished == 2*depth && st.refused == 1 && st.cancelled == 1);
+    assert(st.handoffs == (share ? 1+depth : 0));
+    Ticket retry(true,true,true);
+    assert(gate.acquire(retry));
+    gate.release(retry);
+}
+
 int main() {
     {
         Gate normal, fast(12s,120s,1500ms);
@@ -155,6 +220,13 @@ int main() {
     alternating(false);
     first_turn();
     pressure();
+    for (unsigned depth : {6,13,17,24}) {
+        for (unsigned drop : {1u,depth/2,depth-1}) {
+            backlog(depth,drop,true,false);
+            backlog(depth,drop,true,true);
+            backlog(depth,drop,false,true);
+        }
+    }
     for (int n=0; n<80; ++n) {
         Gate gate;
         Ticket owner(true,false,true);

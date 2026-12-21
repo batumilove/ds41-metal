@@ -6,6 +6,16 @@ headroom. A four-layer probe still pins tens of gigabytes. All probes use
 synthetic sequences, the local model directory and the normal shader path.
 They neither listen on a port nor use the production disk tiers.
 
+`make test-queue` is CPU-only and requires no model files. It checks
+single-owner access, ordered streaming starts, priority aging, cancellation,
+handoffs, retryable fleet admission and pressure recovery. In the sustained
+queue tests, 6, 13, 17 or 24 waiting calls are joined by an equal number
+of new calls while an owner is active. A managed retry can enter after
+the backlog drains. An older ineligible guest cannot be skipped by a
+younger eligible stream. A new request after a tool call has no reserved
+position. These tests validate order of admission, not completion order
+or observed time to first token.
+
 `make test-disk` creates a private temporary directory, uses real Metal
 buffers without loading a model, and tests file identity, damaged keys,
 startup cleanup, concurrent spill coalescing, caps and tier migration.

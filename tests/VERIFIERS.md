@@ -23,7 +23,13 @@ It half-closes either stream during verification and checks that the
 surviving client finishes. A JSON client that half-closes its request
 must still receive its reply. A shared failure after both histories
 change must produce an SSE error and HTTP 502 for JSON, release both
-slots and allow fresh requests to succeed. No port is opened.
+slots and allow fresh requests to succeed. The slow-reader cases use
+small socket buffers and withhold reads from one stream until its peer
+finishes. The inference slot must be free at that point.
+The slow stream must then deliver the same seeded deltas in order, or
+count a late disconnect once. The transport test also forces partial
+writes, a buffer overflow and a simulated no-progress timeout.
+No port is opened.
 The simulated timings do not measure model performance.
 
 `make test-queue` is CPU-only and requires no model files. It checks

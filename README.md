@@ -54,6 +54,14 @@ for both streams. An unsupported batch shape uses separate verification.
 Missing history or a failed shared GPU command ends both affected requests
 with `paired_verification_failed` to keep incomplete caches out of later steps.
 
+For eligible chats, a full streaming socket can hold up to 256 KiB of
+unsent events per request. The server cancels that stream if the buffer
+would overflow or writes keep making no progress for five seconds.
+The engine is free for other work during final delivery of SSE or JSON.
+`finishing` counts those responses until delivery succeeds or fails.
+When draining traffic, wait for `active`, `paused`, `queued` and `finishing`
+to reach zero.
+
 ### Queue and admission
 
 Streaming requests and chats with at most four output tokens have priority

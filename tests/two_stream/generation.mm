@@ -305,12 +305,18 @@ int main() {
         exercise(tok,1.f,-1,true);
         exercise(tok,1.f,-1,false,FollowUp);
         exercise(tok,1.f,-1,false,Replay);
-        test_http(tok,true,true);
+        test_stream_buffer();
+        const auto ready=test_http(tok,true,true);
         test_http(tok,true,false);
         test_http(tok,false,false);
         test_http(tok,true,true,0);
         test_http(tok,true,true,1);
         test_http(tok,true,false,1); // Non-streaming clients can half-close.
         test_http(tok,true,false,-1,true);
+        for (int slow : {0,1}) {
+            const auto delayed=test_http(tok,true,true,-1,false,slow);
+            assert(ready==delayed);
+        }
+        test_http(tok,true,true,-1,false,0,true);
     }
 }

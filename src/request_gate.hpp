@@ -33,6 +33,7 @@ public:
         bool paired = false;
         bool dual_eligible = false;
         bool decoding = false;
+        bool output_only = false;
         uint64_t dual_key = 0;
         bool fleet = false;
         bool refused = false;
@@ -49,7 +50,7 @@ public:
         }
     };
     struct Status {
-        unsigned active, paused, queued, urgent, admit;
+        unsigned active, paused, queued, urgent, admit, finishing;
         uint64_t finished, cancelled, refused, errors, handoffs;
         double active_s, oldest_s, median_s;
         unsigned samples;
@@ -60,6 +61,7 @@ public:
               << ",\"inference_slots\":1,\"session_limit\":2,\"active\":" << active
               << ",\"paused\":" << paused << ",\"queued\":" << queued
               << ",\"queued_interactive\":" << urgent << ",\"admit\":" << admit
+              << ",\"finishing\":" << finishing
               << ",\"hold\":" << (hold ? "true" : "false")
               << ",\"active_s\":" << active_s << ",\"oldest_wait_s\":" << oldest_s
               << ",\"wait_samples\":" << samples << ",\"wait_p50_s\":" << median_s
@@ -79,6 +81,7 @@ private:
     Ticket* active = nullptr;
     Ticket* suspended = nullptr;
     Ticket* reserved = nullptr;
+    unsigned finishing = 0;
     bool maintenance = false;
     std::atomic<unsigned> eligible_waiting{0};
     std::deque<double> waits;
@@ -127,7 +130,7 @@ private:
         const unsigned limit = pressure ? 1 : 2;
         const unsigned avail = load < limit ? limit - load : 0;
         return {running, paused, queued, unsigned(std::count_if(pending.begin(), pending.end(),
-                [](auto* p) { return p->interactive; })), avail, completed, cancelled,
+                [](auto* p) { return p->interactive; })), avail, finishing, completed, cancelled,
                 refused, errors, handoffs, active ? active->active_seconds(now) : 0,
                 oldest, md, unsigned(waits.size()), pressure};
     }
@@ -145,6 +148,11 @@ private:
         if (!active && pending.empty()) idle_since = Clock::now();
         if (active) turn.notify_one();
         else cv.notify_all();
+    }
+    void return_slot(Ticket& t) {
+        if (active != &t) std::abort();
+        state(Clock::now());
+        resume();
     }
     void suspend(std::unique_lock<std::mutex>& lk, Ticket& t, Time begin) {
         active = suspended;
@@ -205,14 +213,23 @@ public:
         }
     }
     enum class Result { Done, Cancelled, Error };
+    // No more engine access after this call. The handler still owns the
+    // socket and reports a single final result after delivering the response.
+    void finish_inference(Ticket& t) {
+        std::lock_guard<std::mutex> lk(mu);
+        return_slot(t);
+        t.output_only = true;
+        ++finishing;
+    }
     void release(Ticket& t, Result result = Result::Done) {
         std::lock_guard<std::mutex> lk(mu);
-        if (active != &t) std::abort();
-        state(Clock::now());
+        if (t.output_only) {
+            t.output_only = false;
+            --finishing;
+        } else return_slot(t);
         if (result == Result::Done) ++completed;
         else if (result == Result::Cancelled) ++cancelled;
         else ++errors;
-        resume();
     }
     // Cheap poll before allocating the second sequence. Recheck under lock
     // after the buffers are ready, since the waiting client can disconnect.

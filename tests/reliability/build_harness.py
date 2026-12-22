@@ -18,6 +18,7 @@ headers='''#include "TOKENIZER_FILE"
 #include <condition_variable>
 #include <chrono>
 #include <sys/socket.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <cerrno>
 #include <csignal>

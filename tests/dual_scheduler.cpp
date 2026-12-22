@@ -56,6 +56,27 @@ static void test_no_wait() {
     std::printf("four solo proposals %.3f ms\n", Gate::seconds(elapsed)*1000);
 }
 
+static void test_output_only() {
+    Gate gate;
+    // A pending socket write no longer owns KV. Reporting a late failure
+    // must not release a subsequent request's slot or change its result.
+    Gate::Ticket next(true,true,true);
+    {
+        Guard slow(gate,true,true,true,{},true,7);
+        assert(slow.acquired);
+        gate.finish_inference(slow.ticket);
+        auto st=gate.status();
+        assert(st.admit==2 && st.finishing==1 && !st.active && !st.finished);
+        assert(gate.acquire(next));
+        slow.result=Gate::Result::Cancelled;
+    }
+    auto st=gate.status();
+    assert(st.active && !st.finishing && st.cancelled==1 && !st.finished);
+    gate.release(next);
+    st=gate.status();
+    assert(st.finished==1 && st.cancelled==1 && !st.active && !st.finishing);
+}
+
 static void test_repeated_pairs() {
     Gate gate;
     FakeEngine e;
@@ -294,6 +315,7 @@ static void test_backlog() {
 int main() {
     alarm(20); // A broken handoff must fail the test instead of hanging CI.
     test_no_wait();
+    test_output_only();
     test_repeated_pairs();
     for (auto path : {Path::Wide,Path::Skip,Path::Refuse,Path::CancelBefore,
                       Path::CancelAfter,Path::Error,Path::GuestCancel})

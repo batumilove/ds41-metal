@@ -132,11 +132,11 @@ def request(cfg, lane=None, body=None):
 
 def capacity(cfg):
     cap = request(cfg)
-    keys = ("active", "paused", "queued", "completed", "errors", "cancelled",
+    keys = ("active", "paused", "queued", "finishing", "completed", "errors", "cancelled",
             "dual_paired", "dual_declined")
     if any(type(cap.get(k)) is not int or cap[k] < 0 for k in keys):
         raise CheckFailed("missing or invalid capacity counters")
-    if cap["active"] or cap["paused"] or cap["queued"]:
+    if cap["active"] or cap["paused"] or cap["queued"] or cap["finishing"]:
         raise CheckFailed("test listener is busy")
     return cap
 

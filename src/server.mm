@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <functional>
 #include <mutex>
@@ -800,19 +801,77 @@ struct ClientConnection {
     int fd;
     bool write_failed = false;
     bool cancel_on_eof = false;
+    // Only opted-in chats buffer SSE writes while owning the engine.
+    // No writer thread or engine pointer escapes the handler.
+    static constexpr size_t max_pending = 256u * 1024u;
+    static constexpr int send_timeout_s = 5;
+    using Clock = std::chrono::steady_clock;
+    std::string pending{};
+    Clock::time_point blocked_since{};
+    int stream_flags = -1;
 
-    bool cancelled() const {
+    size_t write_now(const std::string& bytes) {
+        size_t sent = 0;
+        while (sent < bytes.size()) {
+            ssize_t n = ::send(fd, bytes.data()+sent, bytes.size()-sent, 0);
+            if (n > 0) {
+                sent += size_t(n);
+                blocked_since = {};
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                const auto now = Clock::now();
+                if (blocked_since == Clock::time_point{}) blocked_since = now;
+                if (now-blocked_since >= std::chrono::seconds(send_timeout_s)) write_failed = true;
+            } else write_failed = true;
+            break;
+        }
+        return sent;
+    }
+    bool cancelled() {
         if (write_failed) return true;
         char byte;
         ssize_t n = ::recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
         // A non-streaming HTTP client may legitimately half-close its request
         // while still reading the response. Do not discard that response.
         if (n == 0) return cancel_on_eof;
-        return n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+        // A long tool argument may produce no SSE delta until it is complete.
+        // Retry buffered bytes at the same boundaries that check for EOF.
+        if (!pending.empty()) pending.erase(0, write_now(pending));
+        return write_failed;
+    }
+    // Make progress without waiting for a slow receiver. Keep the common
+    // case allocation-free and preserve the byte order across short writes.
+    void stream(const std::string& payload) {
+        if (write_failed) return;
+        // Darwin can still block a send with MSG_DONTWAIT on a full
+        // stream socket. Only this handler uses the accepted descriptor.
+        if (stream_flags < 0) {
+            stream_flags = ::fcntl(fd, F_GETFL);
+            if (stream_flags < 0 || ::fcntl(fd, F_SETFL, stream_flags | O_NONBLOCK) < 0) {
+                write_failed = true;
+                return;
+            }
+        }
+        if (!pending.empty()) pending.erase(0, write_now(pending));
+        if (write_failed) return;
+        const size_t sent = pending.empty() ? write_now(payload) : 0;
+        if (payload.size()-sent > max_pending-pending.size()) write_failed = true;
+        if (!write_failed && sent < payload.size()) pending.append(payload, sent);
     }
     bool send(const std::string& payload) {
         if (write_failed) return false;
-        if (!send_all(fd, payload)) { write_failed = true; return false; }
+        if (stream_flags >= 0) {
+            if (::fcntl(fd, F_SETFL, stream_flags) < 0) { write_failed = true; return false; }
+            stream_flags = -1;
+        }
+        if ((!pending.empty() && !send_all(fd, pending)) || !send_all(fd, payload)) {
+            write_failed = true;
+            return false;
+        }
+        pending.clear();
         return true;
     }
 };
@@ -3328,7 +3387,7 @@ int main(int argc, char** argv) {
                 rtv.tv_usec = 0;
                 ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
                 struct timeval stv{};
-                stv.tv_sec = 5;
+                stv.tv_sec = ClientConnection::send_timeout_s;
                 ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 
                 std::string raw;
@@ -3466,15 +3525,29 @@ int main(int argc, char** argv) {
                         return;
                     }
 
+                    auto send_piece = [&](const std::string& bytes) {
+                        if (dual_eligible) client.stream(bytes);
+                        else client.send(bytes);
+                    };
+                    std::function<void(const std::string&, bool)> on_piece;
                     if (creq.stream) {
-                        client.send( "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-                        auto st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs,
-                            [&](const std::string& piece, bool is_reasoning) {
-                                std::string field = is_reasoning ? "reasoning_content" : "content";
-                                std::string ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"delta\":{\"" + field + "\":\"" + json_escape(piece) + "\"},\"finish_reason\":null}]}\n\n";
-                                client.send( ev);
-                            }, &image_spans, cancelled, &creq, &lk, &dual_coordinator);
-                        if (st.cancelled || cancelled()) { ::close(cfd); return; }
+                        send_piece("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+                        on_piece = [&](const std::string& piece, bool is_reasoning) {
+                            std::string field = is_reasoning ? "reasoning_content" : "content";
+                            std::string ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"delta\":{\"" + field + "\":\"" + json_escape(piece) + "\"},\"finish_reason\":null}]}\n\n";
+                            send_piece(ev);
+                        };
+                    }
+                    auto st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p,
+                                           use_mtp, true, creq.thinking, creq.stop_seqs, on_piece,
+                                           &image_spans, cancelled, &creq, &lk, &dual_coordinator);
+                    if (st.cancelled || cancelled()) { ::close(cfd); return; }
+                    // Final SSE events and JSON can block. Snapshot the last
+                    // engine-owned values before resuming the waiting lane.
+                    const auto disk_tokens = eng.kv_disk_last;
+                    const double slot_s = lk.ticket.active_seconds();
+                    if (dual_eligible) infer_gate.finish_inference(lk.ticket);
+                    if (creq.stream) {
                         if (!st.error_code.empty()) {
                             lk.result = ds41::RequestGate::Result::Error;
                             client.send( chat_model_error_sse(st));
@@ -3503,17 +3576,16 @@ int main(int argc, char** argv) {
                         client.send( ubuf);
                         std::string tc_names;
                         for (size_t ti = 0; ti < st.tool_calls.size(); ++ti) { if (ti) tc_names += ","; tc_names += st.tool_calls[ti].name; }
-                        if (!client.write_failed) lk.result = ds41::RequestGate::Result::Done;
-                        std::printf("[req] api=chat stream=1 id=%s prompt=%d cached=%d disk=%d imgs=%zu gen=%d finish=%s tools=%zu(%s) decl=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d) utc_ms=%lld paused=%.6fs yields=%u slot=%.6fs decode_paused=%.6fs first_sample=%.6fs encoder_yields=%u\n",
-                                    req_id.c_str(), st.prompt_tokens, st.cached_tokens, eng.kv_disk_last, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(), tc_names.c_str(), creq.tool_names.size(),
+                        if (client.write_failed) { ::close(cfd); return; }
+                        lk.result = ds41::RequestGate::Result::Done;
+                        std::printf("[req] api=chat stream=1 id=%s prompt=%d cached=%d disk=%u imgs=%zu gen=%d finish=%s tools=%zu(%s) decl=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d) utc_ms=%lld paused=%.6fs yields=%u slot=%.6fs decode_paused=%.6fs first_sample=%.6fs encoder_yields=%u\n",
+                                    req_id.c_str(), st.prompt_tokens, st.cached_tokens, disk_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(), tc_names.c_str(), creq.tool_names.size(),
                                     wait_s, tok_s, st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
                                     st.mtp_cycles, st.copy_cycles, st.m1_steps,
                                     (long long)ds41::RequestGate::epoch_ms(), st.pause_s, lk.ticket.pauses,
-                                    lk.ticket.active_seconds(), st.decode_pause_s, st.first_sample_s, st.encoder_yields);
+                                    slot_s, st.decode_pause_s, st.first_sample_s, st.encoder_yields);
                         std::fflush(stdout);
                     } else {
-                        auto st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs, nullptr, &image_spans, cancelled, &creq, &lk, &dual_coordinator);
-                        if (st.cancelled || cancelled()) { ::close(cfd); return; }
                         if (!st.error_code.empty()) {
                             lk.result = ds41::RequestGate::Result::Error;
                             client.send( model_error_http("{\"error\":" + model_output_error_json(st) + "}"));
@@ -3543,13 +3615,14 @@ int main(int argc, char** argv) {
                         std::string j = "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"message\":" + msg_json + ",\"finish_reason\":\"" + st.finish_reason + "\"}]," + std::string(ubuf) + "}";
                         std::string resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(j.size()) + "\r\n\r\n" + j;
                         client.send( resp);
-                        if (!client.write_failed) lk.result = ds41::RequestGate::Result::Done;
-                        std::printf("[req] api=chat stream=0 prompt=%d cached=%d disk=%d imgs=%zu gen=%d finish=%s tools=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d) utc_ms=%lld paused=%.6fs yields=%u slot=%.6fs decode_paused=%.6fs first_sample=%.6fs encoder_yields=%u\n",
-                                    st.prompt_tokens, st.cached_tokens, eng.kv_disk_last, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
+                        if (client.write_failed) { ::close(cfd); return; }
+                        lk.result = ds41::RequestGate::Result::Done;
+                        std::printf("[req] api=chat stream=0 prompt=%d cached=%d disk=%u imgs=%zu gen=%d finish=%s tools=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d) utc_ms=%lld paused=%.6fs yields=%u slot=%.6fs decode_paused=%.6fs first_sample=%.6fs encoder_yields=%u\n",
+                                    st.prompt_tokens, st.cached_tokens, disk_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
                                     wait_s, tok_s, st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
                                     st.mtp_cycles, st.copy_cycles, st.m1_steps,
                                     (long long)ds41::RequestGate::epoch_ms(), st.pause_s, lk.ticket.pauses,
-                                    lk.ticket.active_seconds(), st.decode_pause_s, st.first_sample_s, st.encoder_yields);
+                                    slot_s, st.decode_pause_s, st.first_sample_s, st.encoder_yields);
                         std::fflush(stdout);
                     }
                     ::close(cfd);

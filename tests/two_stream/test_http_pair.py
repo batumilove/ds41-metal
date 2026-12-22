@@ -28,7 +28,7 @@ def parse(events, lane=0):
     return client.parse_stream(events, lane, time.perf_counter())
 
 
-CAP = dict(active=0, paused=0, queued=0, completed=4, cancelled=0, errors=0,
+CAP = dict(active=0, paused=0, queued=0, finishing=0, completed=4, cancelled=0, errors=0,
            dual_paired=2, dual_declined=0)
 
 
@@ -75,7 +75,7 @@ class Harness(unittest.TestCase):
 
     def test_capacity_requires_idle_dedicated_listener(self):
         for cap in ({}, dict(CAP, active=1), dict(CAP, queued=1), dict(CAP, paused=1),
-                    dict(CAP, dual_paired=None), dict(CAP, completed=-1)):
+                    dict(CAP, finishing=1), dict(CAP, dual_paired=None), dict(CAP, completed=-1)):
             with patch.object(client, "request", return_value=cap), self.assertRaises(client.CheckFailed):
                 client.capacity(self.cfg)
 

@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "dual_scheduler.hpp"
 #include "request_gate.hpp"
 #include "tokenizer.hpp"
 #include <arpa/inet.h>
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <memory>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sstream>
@@ -554,6 +556,32 @@ struct ChatReq {
     bool thinking = true;
     bool stream = false;
 };
+
+static uint64_t dual_mix(uint64_t h, uint64_t v) {
+    h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+static uint64_t dual_profile_key(const ChatReq& r) {
+    const auto& p = r.profile;
+    uint64_t h = 0xD541D541ULL;
+    auto add_i = [&](int v) { h = dual_mix(h, uint32_t(v)); };
+    auto add_f = [&](float v) { uint32_t bits = 0; std::memcpy(&bits, &v, sizeof(bits)); add_i(int(bits)); };
+    for (int v : {p.series,p.dense,p.hints,p.horizon,p.self_hint,p.spare,p.experts,p.curve,p.width_policy,
+                  p.mkcache,p.shmma,p.qkv,p.fast_rms,p.quick_sample,p.copy_mode,p.width,p.sample_tree,p.trace,
+                  p.schema,p.prefill,p.mtp,p.cache,p.max_draft,p.trace_step,p.mma,p.multi,p.pool,p.stage,p.top3,
+                  p.branch,p.force_branch,p.branch_limit,p.head12,p.stable,p.crc,p.fastgate,p.parallel_top3,p.measure,
+                  p.bridge,p.phrase,p.policy,p.tile}) add_i(v);
+    for (float v : {p.bridge_floor,p.coupled,p.prompt_width,p.mix,p.smooth,p.extra,p.margin,p.threshold,
+                    p.confidence,p.cost,p.tree_weight,r.temperature,r.top_p}) add_f(v);
+    add_i(r.thinking ? 1 : 0);
+    return h;
+}
+
+static bool dual_request_eligible(const ChatReq& r, bool enabled) {
+    return enabled && r.image_urls.empty() && r.tool_names.empty() && r.profile.mtp &&
+           r.max_tokens >= 8 && r.temperature >= 0.f && r.top_p > 0.f;
+}
 
 static std::string extract_image_url_from_block(const JsonVal& blk) {
     if (const auto* iu = blk.get("image_url")) {
@@ -1174,7 +1202,8 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                              std::function<void(const std::string&, bool)> on_piece,
                              const std::vector<ds41::EncodedImageSpan>* image_spans = nullptr,
                              std::function<bool()> cancelled = nullptr, const ChatReq* req = nullptr,
-                             ds41::GateGuard* owner = nullptr) {
+                             ds41::GateGuard* owner = nullptr,
+                             DualPairCoordinator* dual = nullptr) {
     GenStats st;
     st.prompt_tokens = (int)prompt_ids.size();
     auto stopped = [&]() {
@@ -1650,13 +1679,15 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     }
     // The target and its ordinary sampler must verify every proposal.
     // Only the proposal stage can access the local predictor.
+    uint32_t verify_base = 0;
     auto verify_slot=[&](uint32_t slot) -> int32_t {
+        const uint32_t row = verify_base + slot;
         const auto ids=static_cast<const int32_t*>([eng.b_argmax contents]);
         if(hints) {
-            const auto logits=greedy?nullptr:static_cast<const float*>([eng.b_logits contents])+size_t(slot)*129280u;
-            hints->learn(gen_tokens,ids[slot],logits,temperature,false,eng.activeScores(slot));
+            const auto logits=greedy?nullptr:static_cast<const float*>([eng.b_logits contents])+size_t(row)*129280u;
+            hints->learn(gen_tokens,ids[row],logits,temperature,false,eng.activeScores(row));
         }
-        return greedy?ids[slot]:eng.sample_logits(slot,temperature,top_p,rng);
+        return greedy?ids[row]:eng.sample_logits(row,temperature,top_p,rng);
     };
     auto detect_repetition_loop = [&]() -> size_t {
         size_t n = gen_tokens.size();
@@ -1766,7 +1797,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     }
     auto expand_proposals=[&](uint32_t slot) {
         if(!dyn_vocab || greedy || opts.margin<=0.f || eng.active_count>=56000u)return;
-        const auto lg=static_cast<const float*>([eng.b_logits contents])+size_t(slot)*129280u;
+        const auto lg=static_cast<const float*>([eng.b_logits contents])+size_t(verify_base + slot)*129280u;
         const float floor=arm64_max_f32(lg,129280)-opts.margin;
         for(int j=0;j<129280;j+=16) {
             auto a=vmaxq_f32(vld1q_f32(lg+j),vld1q_f32(lg+j+4));
@@ -2289,6 +2320,14 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                     pending_mh_cnt=0;
                 }
                 double fwd_ms = 0.0;
+                DualPairStep dual_step;
+                auto finish_dual_step = [&]() {
+                    if (dual_step.valid() && dual && owner) {
+                        dual->after_commit(eng, *owner, dual_step);
+                        dual_step = DualPairStep{};
+                        verify_base = 0;
+                    }
+                };
                 // Fused bf16_head_fast_argmax_m2..m12 when greedy (+ V15 1-level tree mode when n_alt > 0)!
                 if (stopped()) return st;
                 // Keep every row required by the existing nucleus proof
@@ -2296,11 +2335,25 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                 eng.radius113=(!dyn_vocab && !greedy && temperature>1.e-4f &&
                     temperature<=.45f && top_p>0.f && top_p<1.f) ?
                     std::max(2.45f,22.125f*temperature):0.f;
-                eng.forward(verify_in, M_ver, pos_before, true, seed_copy_mtp, &fwd_ms, greedy, -1, nullptr, 0, 0,
-                            (n_alt > 0 ? M_trunk : 0u), uint32_t(branch_index+1));
+                if (dual && owner && owner->ticket.dual_eligible && !used_copy_only && n_alt == 0 &&
+                    !seed_copy_mtp && M_ver <= 12u) {
+                    dual_step = dual->begin(eng, *owner, verify_in, M_ver, pos_before,
+                                            owner->ticket.dual_key);
+                } else if (dual && owner) {
+                    dual->decline_if_waiting(eng, *owner);
+                }
+                if (dual_step.valid()) {
+                    verify_base = dual_step.row_base;
+                    fwd_ms = dual_step.gpu_ms;
+                } else {
+                    verify_base = 0;
+                    eng.forward(verify_in, M_ver, pos_before, true, seed_copy_mtp, &fwd_ms, greedy, -1, nullptr, 0, 0,
+                                (n_alt > 0 ? M_trunk : 0u), uint32_t(branch_index+1));
+                }
                 eng.radius113=0.f;
                 if(eng.failed113){
                     mark_generation_error(st,"output_projection_failed");
+                    finish_dual_step();
                     return st;
                 }
 
@@ -2323,7 +2376,8 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                     path.assign(gen_tokens.end()-std::min<size_t>(gen_tokens.size(),25),gen_tokens.end());
                     const size_t anchor=path.size();
                     auto learn_slot=[&](uint32_t slot){
-                        hints->learn(path,ids[slot],greedy?nullptr:scores+size_t(slot)*129280u,temperature,true,eng.activeScores(slot));
+                        const uint32_t row = verify_base + slot;
+                        hints->learn(path,ids[row],greedy?nullptr:scores+size_t(row)*129280u,temperature,true,eng.activeScores(row));
                     };
                     for(int j=at;j<high;j++){
                         path.push_back(drafts[j]);
@@ -2345,7 +2399,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                 bool all_ok = true;
                 for (int k = 0; k < n_draft; ++k) {
                     int32_t target_tok = verify_slot(uint32_t(k));
-                    if(target_tok<0){mark_generation_error(st,"output_projection_failed");return st;}
+                    if(target_tok<0){mark_generation_error(st,"output_projection_failed");finish_dual_step();return st;}
                     bool hit = (target_tok == drafts[k]);
                     if(!hit)learn_unused(k,n_draft,n_alt>0 && k<=branch_index);
                     else if(k==branch_index && n_alt>0)learn_unused(k,k,true);
@@ -2407,7 +2461,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                             } else {
                                 const uint32_t leaf_slot = M_trunk + uint32_t(hit_alt);
                                 int32_t leaf_next = verify_slot(leaf_slot);
-                                if(leaf_next<0){mark_generation_error(st,"output_projection_failed");return st;}
+                                if(leaf_next<0){mark_generation_error(st,"output_projection_failed");finish_dual_step();return st;}
                                 next_tok = leaf_next;
                                 if (use_shortlist && leaf_next >= 0 && leaf_next < 129280 && !eng.in_shortlist[size_t(leaf_next)]) {
                                     if (++oos_gen_cnt >= 4) use_shortlist = false;
@@ -2435,7 +2489,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                 }
                 if (all_ok && cont) {
                     int32_t bonus = verify_slot(uint32_t(n_draft));
-                    if(bonus<0){mark_generation_error(st,"output_projection_failed");return st;}
+                    if(bonus<0){mark_generation_error(st,"output_projection_failed");finish_dual_step();return st;}
                     next_tok = bonus;
                     if (!emit_tok(next_tok)) cont = false;
                     pos = pos_before + M_trunk;
@@ -2459,6 +2513,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                     pending_mh_cnt = pos - pos_before;
                     pending_mh_base = pos_before;
                 }
+                finish_dual_step();
                 if (!cont) break;
                 continue;
             }
@@ -2466,6 +2521,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
 
         // Fast bare-metal M=1 decode step (fused fast argmax when greedy!)
         uint32_t pos_before = pos;
+        if (dual && owner) dual->decline_if_waiting(eng, *owner);
         if (use_mtp && eng.has_mtp && pending_mh_cnt) eng.flush_mtp(pending_mh_cnt,pending_mh_base);
         double m1_ms = 0.0;
         if (stopped()) return st;
@@ -3028,7 +3084,7 @@ int main(int argc, char** argv) {
                             "  --kv-cold-after-s <N>  Idle seconds before a warm entry moves to cold (default: 14400)\n"
                             "  --num-layers <N>       Override layer count (default: 40)\n"
                             "  --no-mtp               Disable DSpark MTP speculative decoding\n"
-                            "  --dual-decode          Allocate the verified two-stream target primitive (scheduler remains serial)\n"
+                            "  --dual-decode          Enable exact two-stream target verification and compatible request pairing\n"
                             "  --no-prefill-yield      Disable time sharing of text prefill and decode\n"
                             "  --no-ced               Disable CED prefill skip\n"
                             "  --bench                Run built-in benchmark mode\n");
@@ -3197,14 +3253,16 @@ int main(int argc, char** argv) {
         kv_sa.sa_flags = 0;
         ::sigaction(SIGTERM, &kv_sa, nullptr);
         ::sigaction(SIGINT, &kv_sa, nullptr);
-        std::printf("ds41-metal server ready on http://%s:%d (layers=%d, mtp=%d, ced=%d, max_seq=%u, auth=%d, dual_primitive=%d, dual_scheduler=serial)\n",
+        std::printf("ds41-metal server ready on http://%s:%d (layers=%d, mtp=%d, ced=%d, max_seq=%u, auth=%d, dual_primitive=%d, dual_scheduler=%s)\n",
                     host.c_str(), port, cfg.num_layers, int(eng.has_mtp && use_mtp), int(cfg.ced_prefill),
-                    cfg.max_seq_len, int(!api_key.empty()), int(cfg.dual_decode && eng.second_topk && eng.second_rows));
+                    cfg.max_seq_len, int(!api_key.empty()), int(cfg.dual_decode && eng.second_topk && eng.second_rows),
+                    (cfg.dual_decode && eng.second_topk && eng.second_rows) ? "paired-compatible" : "serial");
         std::fflush(stdout);
 
         std::signal(SIGPIPE, SIG_IGN);
 
         ds41::RequestGate infer_gate;
+        DualPairCoordinator dual_coordinator;
 
         // Keep the 296 GB MTLResidencySet hot in AGX GPU page tables across idle gaps (>10s idle otherwise incurs a ~3.2s re-wire stall).
         std::thread([&]() {
@@ -3317,7 +3375,10 @@ int main(int argc, char** argv) {
                 }
 
                 if (hdr_block.rfind("GET /v1/capacity ", 0) == 0) {
-                    const std::string json = infer_gate.status().json();
+                    std::string json = infer_gate.status().json();
+                    if (!json.empty() && json.back() == '}') json.pop_back();
+                    json += ",\"dual_paired\":" + std::to_string(dual_coordinator.paired_count()) +
+                            ",\"dual_declined\":" + std::to_string(dual_coordinator.declined_count()) + "}";
                     client.send("HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
                                 "Content-Type: application/json\r\nContent-Length: " +
                                 std::to_string(json.size()) + "\r\n\r\n" + json);
@@ -3359,11 +3420,14 @@ int main(int argc, char** argv) {
                     }
                     client.cancel_on_eof = creq.stream;
                     auto cancelled = [&]() { return client.cancelled(); };
+                    const bool dual_eligible = dual_request_eligible(creq, cfg.dual_decode);
+                    const uint64_t dual_key = dual_eligible ? dual_profile_key(creq) : 0;
                     // A small delta can extend a long cached conversation.
                     // Bound engine use by time slices, not serialized body size.
                     ds41::GateGuard lk(infer_gate, creq.stream || creq.max_tokens <= 4,
-                                       ds41::local_chat_inputs(creq.image_urls),
-                                       ds41::fleet_admission(hdr_block), cancelled);
+                                       ds41::local_chat_inputs(creq.image_urls) || dual_eligible,
+                                       ds41::fleet_admission(hdr_block), cancelled,
+                                       dual_eligible, dual_key);
                     if (!acquired(lk)) { ::close(cfd); return; }
                     const double wait_s = lk.ticket.wait_s;
                     auto t_tok0 = std::chrono::steady_clock::now();
@@ -3389,7 +3453,7 @@ int main(int argc, char** argv) {
                                 std::string field = is_reasoning ? "reasoning_content" : "content";
                                 std::string ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"delta\":{\"" + field + "\":\"" + json_escape(piece) + "\"},\"finish_reason\":null}]}\n\n";
                                 client.send( ev);
-                            }, &image_spans, cancelled, &creq, &lk);
+                            }, &image_spans, cancelled, &creq, &lk, &dual_coordinator);
                         if (st.cancelled || cancelled()) { ::close(cfd); return; }
                         if (!st.error_code.empty()) {
                             lk.result = ds41::RequestGate::Result::Error;
@@ -3428,7 +3492,7 @@ int main(int argc, char** argv) {
                                     lk.ticket.active_seconds(), st.decode_pause_s, st.first_sample_s, st.encoder_yields);
                         std::fflush(stdout);
                     } else {
-                        auto st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs, nullptr, &image_spans, cancelled, &creq, &lk);
+                        auto st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs, nullptr, &image_spans, cancelled, &creq, &lk, &dual_coordinator);
                         if (st.cancelled || cancelled()) { ::close(cfd); return; }
                         if (!st.error_code.empty()) {
                             lk.result = ds41::RequestGate::Result::Error;

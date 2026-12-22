@@ -8432,6 +8432,11 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
             const uint32_t w = lane ? M-split : split;
             const uint32_t pos = lane ? other_start : start_pos;
             auto& live = lane ? spare.live : live_tokens;
+            // A preceding speculative verification may have left uncommitted
+            // tail rows in the lane's bookkeeping vector. The next target
+            // step is authoritative at its committed position, so discard
+            // that tail before appending this step's rows.
+            if (live.size() > pos) live.resize(pos);
             if (live.size()!=pos) std::abort();
             live.insert(live.end(),token_ids+a,token_ids+a+w);
             if (lane) engram.seq_cache.swap(spare.seq);

@@ -31,6 +31,8 @@ public:
         bool interactive = false;
         bool guest_eligible = false;
         bool paired = false;
+        bool dual_eligible = false;
+        uint64_t dual_key = 0;
         bool fleet = false;
         bool refused = false;
         Time arrived{};
@@ -152,6 +154,7 @@ public:
             return false;
         }
         pending.push_back(&t);
+        cv.notify_all();
         if (t.guest_eligible) eligible_waiting.fetch_add(1, std::memory_order_relaxed);
         for (;;) {
             if (abort && abort()) {
@@ -202,6 +205,22 @@ public:
         auto* p = next(now);
         return p && p->guest_eligible;
     }
+    // Wait briefly for a compatible second request to enter the queue. This
+    // keeps the active request from racing past the pairing point before a
+    // concurrently arriving request has had a chance to acquire the gate.
+    bool wait_for_dual_partner(const Ticket& t, uint64_t key, Duration timeout) {
+        std::unique_lock<std::mutex> lk(mu);
+        if (active != &t) return false;
+        const auto until = Clock::now() + timeout;
+        for (;;) {
+            if (active != &t) return false;
+            for (auto* p : pending) {
+                if (p != &t && p->guest_eligible && p->dual_eligible && p->dual_key == key)
+                    return true;
+            }
+            if (cv.wait_until(lk, until) == std::cv_status::timeout) return false;
+        }
+    }
     // Give a newly waiting client its first turn sooner. Once both
     // clients have started, keep the full slice to limit switch overhead.
     Duration budget(const Ticket& t) const {
@@ -229,6 +248,43 @@ public:
         cv.notify_all();
         cv.wait(lk, [&]{ return active == &t; });
         t.paired = suspended != nullptr;
+        t.slice = Clock::now();
+        t.paused_s += seconds(t.slice-begin);
+        ++t.pauses;
+        return true;
+    }
+    bool offer_dual(Ticket& t, uint64_t key) {
+        std::unique_lock<std::mutex> lk(mu);
+        const auto begin = Clock::now();
+        if (active != &t || suspended) return false;
+        auto p = std::find_if(pending.begin(), pending.end(), [&](auto* q) {
+            return q->guest_eligible && q->dual_eligible && q->dual_key == key;
+        });
+        if (p == pending.end()) return false;
+        reserved = *p;
+        active = nullptr;
+        suspended = &t;
+        cv.notify_all();
+        cv.wait(lk, [&]{ return active == &t; });
+        t.paired = suspended != nullptr;
+        t.slice = Clock::now();
+        t.paused_s += seconds(t.slice-begin);
+        ++t.pauses;
+        return true;
+    }
+    // Pair handoffs are a two-phase rendezvous around one exact GPU step.
+    // They intentionally bypass the normal time quantum, then block until
+    // the other request has completed its half of the step. Ordinary
+    // scheduling continues through offer() after this rendezvous.
+    bool pair_offer(Ticket& t) {
+        std::unique_lock<std::mutex> lk(mu);
+        if (active != &t || !suspended) return false;
+        const auto begin = Clock::now();
+        active = suspended;
+        suspended = &t;
+        cv.notify_all();
+        cv.wait(lk, [&]{ return active == &t; });
+        t.paired = true;
         t.slice = Clock::now();
         t.paused_s += seconds(t.slice-begin);
         ++t.pauses;
@@ -269,8 +325,12 @@ struct GateGuard {
     bool acquired;
     RequestGate::Result result = RequestGate::Result::Cancelled;
     GateGuard(RequestGate& g, bool high, bool small, bool fleet,
-              const std::function<bool()>& abort) :
-        gate(g), ticket(high, small, fleet), acquired(g.acquire(ticket, abort)) {}
+              const std::function<bool()>& abort, bool dual = false, uint64_t dual_key = 0) :
+        gate(g), ticket(high, small, fleet) {
+        ticket.dual_eligible = dual;
+        ticket.dual_key = dual_key;
+        acquired = g.acquire(ticket, abort);
+    }
     GateGuard(const GateGuard&) = delete;
     GateGuard& operator=(const GateGuard&) = delete;
     ~GateGuard() { if (acquired) gate.release(ticket, result); }

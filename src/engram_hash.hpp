@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -16,6 +17,7 @@
 namespace ds41 {
 
 struct EngramMmapLayer {
+    std::shared_ptr<EngramBlocks> blocks;
     int fd_w = -1, fd_s = -1;
     const uint8_t* map_w = nullptr; size_t map_w_len = 0; uint64_t off_w = 0;
     const uint8_t* map_s = nullptr; size_t map_s_len = 0; uint64_t off_s = 0;
@@ -34,6 +36,7 @@ struct EngramMmapLayer {
         auto itw = repo.tensors.find(kw);
         auto its = repo.tensors.find(ks);
         if (itw == repo.tensors.end() || its == repo.tensors.end()) return false;
+        if (itw->second.shape.empty() || itw->second.shape[0]<=0) return false;
         num_rows = (uint64_t)itw->second.shape[0];
 
         auto map_file = [](const std::string& path, int& fd, const uint8_t*& ptr, size_t& len) -> bool {
@@ -51,9 +54,42 @@ struct EngramMmapLayer {
 
         off_w = itw->second.data_offset;
         off_s = its->second.data_offset;
+        auto w=repo.blocked.find(itw->second.file);
+        auto s=repo.blocked.find(its->second.file);
+        if (w!=repo.blocked.end() || s!=repo.blocked.end()) {
+            const auto& wt=itw->second;
+            const auto& sc=its->second;
+            if (w!=s || wt.dtype!=DType::F8_E4M3 || sc.dtype!=DType::F8_E8M0 ||
+                wt.shape.size()!=2 || sc.shape.size()!=2 || wt.shape[1]!=256 ||
+                sc.shape[1]!=8 || sc.shape[0]!=wt.shape[0] ||
+                num_rows>w->second->size()/264 || wt.nbytes!=num_rows*256 ||
+                sc.nbytes!=num_rows*8 || off_w+wt.nbytes!=off_s ||
+                off_s+sc.nbytes!=w->second->size()) return false;
+            blocks=w->second;
+            return true;
+        }
         if (!map_file(repo.model_dir + "/" + itw->second.file, fd_w, map_w, map_w_len)) return false;
         if (!map_file(repo.model_dir + "/" + its->second.file, fd_s, map_s, map_s_len)) return false;
         return true;
+    }
+
+    void dequant(uint64_t row, const float* lut, uint16_t* dst, bool use_pread=false) const {
+        uint8_t weights[256], scales[8];
+        const uint64_t offset=off_w+row*256;
+        const uint64_t scale=off_s+row*8;
+        if (blocks) {
+            if (!blocks->read(offset,weights,sizeof weights) || !blocks->read(scale,scales,sizeof scales)) {
+                std::fprintf(stderr,"Unreadable or damaged Engram block.\n");
+                std::abort();
+            }
+            arm64_engram_dequant_256(weights,scales,lut,dst);
+        } else if (use_pread) {
+            if (::pread(fd_w,weights,sizeof weights,off_t(offset))!=ssize_t(sizeof weights))
+                std::abort();
+            arm64_engram_dequant_256(weights,map_s+scale,lut,dst);
+        } else {
+            arm64_engram_dequant_256(map_w+offset,map_s+scale,lut,dst);
+        }
     }
 };
 
@@ -159,8 +195,6 @@ struct EngramHasher {
         const int64_t* mult = multipliers.data() + layer_slot * max_ngram;
         const int64_t* prm  = primes.data() + layer_slot * n_hash_cols;
         const int64_t* off  = offsets.data() + layer_slot * n_hash_cols;
-        const uint8_t* base_w = ssd.map_w + ssd.off_w;
-        const uint8_t* base_s = ssd.map_s + ssd.off_s;
 
         uint32_t pos = start_pos + m;
         uint32_t ng = 1u + (col / n_heads);
@@ -176,10 +210,8 @@ struct EngramHasher {
         uint64_t row = uint64_t(rem + off[col]);
         if (row >= ssd.num_rows) row = 0;
 
-        const uint8_t* wr = base_w + row * 256ULL;
-        const uint8_t* sr = base_s + row * 8ULL;
         uint16_t* dst = dst_bf16 + size_t(m) * (n_hash_cols * 256u) + size_t(col) * 256u;
-        arm64_engram_dequant_256(wr, sr, fp8_lut, dst);
+        ssd.dequant(row,fp8_lut,dst);
     }
 
     inline uint64_t compute_row(uint32_t layer_slot, uint32_t pos, uint32_t col) const {
@@ -202,10 +234,7 @@ struct EngramHasher {
 
     inline void dequant_row_bf16(uint32_t layer_slot, uint64_t row, uint16_t* dst256) const {
         const auto& ssd = ssd_layers[layer_slot];
-        uint8_t wr[256];
-        ::pread(ssd.fd_w, wr, 256u, off_t(ssd.off_w + row * 256ULL));
-        const uint8_t* sr = (ssd.map_s + ssd.off_s) + row * 8ULL;
-        arm64_engram_dequant_256(wr, sr, fp8_lut, dst256);
+        ssd.dequant(row,fp8_lut,dst256,true);
     }
 
     void fetch_engram_bf16(uint32_t layer_slot, uint32_t start_pos, uint32_t M, uint16_t* dst_bf16) const {
@@ -313,10 +342,8 @@ struct EngramHasher {
                 if (rem < 0) rem += p;
                 uint64_t row = uint64_t(rem + off[c]);
                 if (row >= ssd.num_rows) row = 0ULL;
-                const uint8_t* wr = (ssd.map_w + ssd.off_w) + row * 256ULL;
-                const uint8_t* sr = (ssd.map_s + ssd.off_s) + row * 8ULL;
                 uint16_t* dst = dst_bf16 + size_t(m) * (n_hash_cols * 256u) + size_t(c) * 256u;
-                arm64_engram_dequant_256(wr, sr, fp8_lut, dst);
+                ssd.dequant(row,fp8_lut,dst);
             }
         });
     }

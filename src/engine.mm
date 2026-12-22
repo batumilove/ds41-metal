@@ -794,6 +794,15 @@ bool DS41Engine::init(const EngineConfig& config) {
         std::fprintf(stderr, "Failed to load safetensors index from %s\n", cfg.model_dir.c_str());
         return false;
     }
+    if (!repo.blocked.empty()) {
+        // Disk snapshots fingerprint regular shard headers and sizes. Do
+        // not allow an incomplete fingerprint for the alternate layout.
+        if (!cfg.kv_warm_dir.empty() || !cfg.kv_cold_dir.empty()) {
+            std::fprintf(stderr,"Disk KV tiers require uncompressed Engram shards.\n");
+            return false;
+        }
+        std::printf("Lossless Engram blocks: %zu shards, memory-only KV.\n",repo.blocked.size());
+    }
     if (!engram.init(cfg.engram_bin, repo)) {
         std::fprintf(stderr, "Failed to init Engram hasher\n");
         return false;

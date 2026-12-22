@@ -1,4 +1,6 @@
 #pragma once
+#include "engram_blocks.hpp"
+#include <memory>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -128,10 +130,12 @@ public:
 struct SafetensorsRepo {
     std::string model_dir;
     std::unordered_map<std::string, TensorInfo> tensors;
+    std::unordered_map<std::string, std::shared_ptr<EngramBlocks>> blocked;
     std::vector<std::string> shard_files;
 
     bool load_index(const std::string& dir) {
         model_dir = dir;
+        blocked.clear();
         std::string idx_path = dir + "/model.safetensors.index.json";
         int fd = ::open(idx_path.c_str(), O_RDONLY);
         if (fd < 0) return false;
@@ -186,7 +190,17 @@ struct SafetensorsRepo {
         if (!view) fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) return false;
         struct stat data_stat{};
-        if (::stat(path.c_str(), &data_stat) != 0) {::close(fd); return false;}
+        std::shared_ptr<EngramBlocks> blocks;
+        if (::stat(path.c_str(), &data_stat) != 0) {
+            // Only offset views over pure Engram shards may use this storage.
+            // A broken link or an inaccessible original must still be an error.
+            if (!view || errno!=ENOENT || ::lstat(path.c_str(), &data_stat)==0 || errno!=ENOENT) {
+                ::close(fd); return false;
+            }
+            blocks=std::make_shared<EngramBlocks>();
+            if (!blocks->open(path+".ds41z")) { ::close(fd); return false; }
+            data_stat.st_size=off_t(blocks->size());
+        }
         uint64_t hdr_len = 0;
         if (::pread(fd, &hdr_len, 8, 0) != 8) { ::close(fd); return false; }
         if (hdr_len > 64 * 1024 * 1024) { ::close(fd); return false; }
@@ -195,6 +209,7 @@ struct SafetensorsRepo {
         ::close(fd);
 
         uint64_t base_off = view ? 0 : 8 + hdr_len;
+        unsigned packed_tensors=0;
         JsonScanner js(hdr.data(), hdr.size());
         if (!js.consume('{')) return false;
         while (!js.eof()) {
@@ -243,9 +258,19 @@ struct SafetensorsRepo {
                     }
                     js.consume(',');
                 }
+                if (blocks) {
+                    if (ti.name!="layers.1.engram.embed.weight" && ti.name!="layers.1.engram.embed.scale" &&
+                        ti.name!="layers.14.engram.embed.weight" && ti.name!="layers.14.engram.embed.scale")
+                        return false;
+                    if (++packed_tensors>2 || tensors.count(ti.name)) return false;
+                }
                 tensors.emplace(ti.name, std::move(ti));
             }
             js.consume(',');
+        }
+        if (blocks) {
+            if (packed_tensors!=2) return false;
+            blocked.emplace(fn,std::move(blocks));
         }
         return true;
     }
@@ -256,6 +281,8 @@ struct SafetensorsRepo {
         if (it == tensors.end()) return false;
         const auto& ti = it->second;
         if (ti.nbytes > max_bytes) return false;
+        auto packed=blocked.find(ti.file);
+        if (packed!=blocked.end()) return packed->second->read(ti.data_offset,dst,ti.nbytes);
         std::string path = model_dir + "/" + ti.file;
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) return false;

@@ -20,6 +20,38 @@ or scales from other revisions. Reserve extra disk space for the OS and
 other services. Measure actual available space after clearing caches.
 APFS snapshots can retain deleted blocks.
 
+### Optional lossless storage for Engram tables
+
+The two large, read-only Engram shards can instead be stored in 16 KiB
+zlib blocks. This affects only disk storage and lookup time. The complete
+safetensors byte stream, including its original header and scales, must
+round-trip to the trusted SHA-256 digest. The reader uses the unmodified
+offset views. Provide either the ordinary shard or its `.ds41z` companion
+named after that shard in the destination directory. The ordinary file
+takes precedence. Never substitute compressed bytes for a safetensors
+file. A missing view, other tensor type, damaged table or damaged block
+stops loading or generation. Disk KV tiers are disabled for this layout
+because their normal fingerprint requires the original shard headers.
+
+Use a separate destination for the compressed files. Leave the original
+model directory intact. Repeat for each pure Engram shard with its own
+known byte count and digest from the original revision. The following
+commands require Python 3.9 or newer. The server needs only system zlib.
+
+```sh
+make test-engram-blocks
+python3 -B scripts/engram_blocks.py pack "$original" --out "$destination.ds41z" \
+  --bytes "$original_bytes" --sha256 "$original_sha256"
+python3 -B scripts/engram_blocks.py verify "$destination.ds41z" \
+  --bytes "$original_bytes" --sha256 "$original_sha256"
+```
+
+To restore an ordinary shard, use `unpack` with the same size and digest
+and an unused `--out` path. Recheck free space before doing so. The
+original shard is larger and the source remains in place.
+
+### Start a bounded trial
+
 Check Metal's recommended working set, free memory, swap and competing
 processes. Each bank holds 384 complete expert slots (6.53 GiB). Twelve
 banks reserve 78.31 GiB for those slots. Allow for the remaining weights,

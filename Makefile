@@ -2,11 +2,11 @@ CXX      := $(shell /usr/bin/xcrun --find clang++)
 DS41_SDK_PATH ?= $(shell /usr/bin/xcrun --show-sdk-path)
 CXXFLAGS := -isysroot "$(DS41_SDK_PATH)" -O3 -std=c++20 -mcpu=apple-m3 -fno-exceptions -fno-rtti -fno-math-errno -fno-trapping-math -fomit-frame-pointer -flto -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations
 OBJCXX   := -ObjC++ -fobjc-arc
-LDFLAGS  := -framework Accelerate -framework Metal -framework Foundation -framework CoreGraphics -framework ImageIO -lpthread
+LDFLAGS  := -framework Accelerate -framework Metal -framework Foundation -framework CoreGraphics -framework ImageIO -lpthread -lz
 
 all: build/ds41-server
 
-build/ds41-server: src/expert_cache.hpp src/expert_pager.hpp src/request_gate.hpp src/dual_scheduler.hpp src/safetensors.hpp src/metal_ctx.hpp src/arm64_kernels.h src/engram_hash.hpp src/tokenizer.hpp src/vision.hpp src/engine.hpp src/engine.mm src/server.mm src/tool_draft.hpp src/sampling.hpp src/tokenizer_split.mm src/tokenizer_split.hpp shaders/ds41.metal
+build/ds41-server: src/engram_blocks.hpp src/expert_cache.hpp src/expert_pager.hpp src/request_gate.hpp src/dual_scheduler.hpp src/safetensors.hpp src/metal_ctx.hpp src/arm64_kernels.h src/engram_hash.hpp src/tokenizer.hpp src/vision.hpp src/engine.hpp src/engine.mm src/server.mm src/tool_draft.hpp src/sampling.hpp src/tokenizer_split.mm src/tokenizer_split.hpp shaders/ds41.metal
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc src/engine.mm src/server.mm src/tokenizer_split.mm $(LDFLAGS) -o $@
 
@@ -84,3 +84,10 @@ expert-parity:
 .PHONY: expert-lanes
 expert-lanes: slice-sources
 	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc build/slice/engine.mm src/tokenizer_split.mm tests/expert_lanes.mm $(LDFLAGS) -o build/expert-lanes
+
+.PHONY: test-engram-blocks
+test-engram-blocks:
+	mkdir -p build
+	$(CXX) -isysroot "$(DS41_SDK_PATH)" -Isrc -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined tests/engram_blocks.cpp -lz -o build/engram-blocks-test
+	$(CXX) -isysroot "$(DS41_SDK_PATH)" -Isrc -std=c++20 -mcpu=apple-m3 -Wall -Wextra -Werror -Wno-unused-parameter -O1 -g -fsanitize=address,undefined -fblocks tests/engram_paths.cpp -lz -o build/engram-paths-test
+	UBSAN_OPTIONS=halt_on_error=1 python3 -B tests/test_engram_blocks.py

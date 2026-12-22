@@ -61,39 +61,63 @@ Keep disk KV off during qualification.
 
 ```sh
 make
-make test-expert-cache test-metal
-make expert-parity expert-lanes
+make test-expert-cache test-metal test-dual-scheduler
+make expert-parity expert-lanes expert-requests
 weights="$HOME/.local/share/ds41-zebra/weights"
 ./build/expert-parity "$weights"
 ./build/expert-lanes "$weights"
+./build/expert-requests "$weights"
 ```
 
 The first diagnostic compares restored logits with the regular loader
 over four real layers. One bank forces eviction. The second compares two
 independent ordered sequences to paired execution with draft weights
-loaded on a synthetic four-layer stack. Inspect the final VERIFIED lines.
-For the real 40-layer paired comparison, reserve a private machine or an
-exclusive window and run
-`EXCLUSIVE_DUAL_TEST=1 ./build/expert-lanes "$weights" --full`.
-It uses twelve banks. A partial test cannot establish full-model parity.
-
-For an isolated API check on an unused loopback port, run from the
-release directory. Keep existing listener addresses and production
-routing unchanged.
+loaded on a synthetic four-layer stack. The third runs the server's request
+loop with two threads. It uses straight proposals and fixed seeds to test
+repeated pairing, prefill handoffs, unequal lengths and rejected drafts at
+odd positions. Compare the complete token streams and inspect the final
+VERIFIED lines. For the real 40-layer comparisons, reserve a private
+machine or an exclusive window. Both full tests use twelve banks.
 
 ```sh
-./build/ds41-server --model-dir "$weights" \
-  --tokenizer-bin "$weights/tokenizer.bin" --engram-bin "$weights/engram_tables.bin" \
-  --expert-banks 12 --max-seq-len 8192 --dual-decode \
-  --host 127.0.0.1 --port 18088
+EXCLUSIVE_DUAL_TEST=1 ./build/expert-lanes "$weights" --full
+EXCLUSIVE_DUAL_TEST=1 ./build/expert-requests "$weights" --full
 ```
 
-Verify the startup residency line, `/v1/models`, a short deterministic
-completion and two unrelated simultaneous completions. Compare decoded
-tokens against a trusted reference. Record wall time, memory pressure,
-swap and generated tokens per second for one and two sessions. Stop this
-private process to release its banks. There is no change to the weight
-files, service settings or startup jobs.
+The 40-layer tests compare serial and paired execution of the paged
+model. A four-layer comparison cannot establish equivalence with a
+fully resident 40-layer server.
+
+### Private API and foreground use
+
+From the release root, check that other inference workers are idle.
+The optional Python launcher uses only the standard library and the
+macOS command line tools. It requires an unused loopback port (default
+18088), 32 GiB physically free and an estimated 144 GiB of available
+memory. Its 12-bank, 8,192-token profile has no disk KV. The preflight
+checks file presence and resources. Verify the full manifest separately.
+
+```sh
+python3 -B scripts/paged_local.py --model-dir "$weights" --preflight
+python3 -B scripts/paged_local.py --model-dir "$weights" --verify "$(mktemp -d)/trial"
+python3 -B scripts/paged_local.py --model-dir "$weights" --serve
+```
+
+The verification command uses two independent starts with empty caches.
+It verifies the child owns the listener, the model alias, a short answer,
+a structured tool proposal, and identical streamed text and code in serial
+and concurrent runs. It checks that a joint target step occurred, no
+requests failed and both sessions drained. The tool is never executed.
+Compare wall rates for the full panel separately from the generation
+rate for each request. The check stops both processes and prints aggregate
+JSON records. The private trial directory contains each server log.
+
+The foreground command prints the local API base and a temporary
+`key_file` path. Configure the local client with model `deepseek-1214` and
+the bearer token read from that file. Keep the file private. Drain requests,
+then press Control-C in the launcher to release memory and remove the key.
+No process is registered for automatic startup. Keep existing listeners
+and production routing unchanged.
 
 ## What changes
 

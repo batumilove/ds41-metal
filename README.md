@@ -1,23 +1,32 @@
 # ds41-metal
 
-> **Fork development branch.** The deployed reference is `d54dd7f`
-> (candidate375d). Later commits require separate qualification. See
-> [PROVENANCE.md](PROVENANCE.md) for the build hash and evidence.
+> **Fork development branch.** The historical disk-tier qualification
+> covers `d54dd7f` (candidate375d). See [PROVENANCE.md](PROVENANCE.md)
+> for that build's hash and evidence. Qualify later builds separately.
 
 This C, ARM64, Objective-C++ and Metal 4 server runs `DeepSeek-V4.1-Flash`
-at its original FP8, MXFP4 and BF16 checkpoint precision on a 512 GB Apple
-M3 Ultra. Serving uses no Python runtime.
+at its original FP8, MXFP4 and BF16 checkpoint precision. A 512 GB M3 Ultra
+can keep the routed weights resident. Smaller Macs can
+[page experts from local storage](docs/paged-experts.md).
+The native server has no Python runtime dependency.
 
 ## Serving several agents
 
 There is one physical inference slot. A request releases it when the reply
 finishes, including a tool call. The client runs the tool. Its follow-up
 enters as another request and can reuse an exact cached prefix. No slot is
-reserved between calls. The deployed reference serializes whole requests.
+reserved between calls.
 
-The engine also contains an opt-in, exact two-stream target primitive. Start the binary with `--dual-decode` to allocate its second-lane work buffers and expose `dual_primitive=1` in the ready log when allocation succeeds. The HTTP scheduler remains serial until request-level rendezvous, sampler ownership, rollback and cancellation handling are qualified. This flag does not change live scheduling or output behavior.
+With `--dual-decode`, check for `dual_primitive=1` and
+`dual_scheduler=paired-compatible` at startup. Two compatible text chat
+requests can share a target pass when their combined verification width
+fits twelve rows. Each keeps its own sampler, token history and rollback
+position. One request proceeds immediately when no match is available.
+Inspect changes in `dual_paired` and `dual_declined` on `/v1/capacity`
+to distinguish paired steps from ordinary time sharing. A pair of open
+connections alone does not demonstrate shared model work.
 
-The candidate can give a second text request its first turn after two
+Outside a shared target step the server can give a second text request its first turn after two
 seconds of active work. With two requests running, each takes a turn of
 roughly four seconds. Handoffs occur only at a safe boundary, so a turn
 can run longer. Text prompt chunks with at least 4,096 rows have an
@@ -48,8 +57,9 @@ the next eligible request. It cannot evict two resident sequences.
 
 ## Prefix KV disk tiers
 
-Disk tiers are off by default. Assign private directories with
-`--kv-warm-dir` and `--kv-cold-dir`. Production uses a 2 GiB warm cap,
+Disk tiers are off by default. The compressed Engram layout requires
+memory-only KV. With ordinary shards use private directories for
+`--kv-warm-dir` and `--kv-cold-dir`. The historical reference used a 2 GiB warm cap,
 1,500,000 MiB cold cap, 900 seconds to cool and `--kv-cold-direct-mb 64`.
 Snapshots at or above that threshold go directly to cold storage when it
 is available. They stay there on a hit. Files contain request state and
@@ -66,15 +76,16 @@ or make concurrently modifying the cache from another process safe.
 ## Offline checks
 
 ```sh
-make test-queue
+make test-queue test-dual-scheduler test-expert-cache test-engram-blocks
 make test-disk test-sequences test-metal
 python3 -B tests/test_verifiers.py
+python3 -B tests/test_paged_local.py
 make prefill-verifier slice-verifier dual-verifier duplex-verifier
 ```
 
 Building the verifiers does not load weights. See the
-[test guide](tests/VERIFIERS.md) before running a GPU test. The shared
-two-stream verifier is experimental and is excluded from the HTTP server.
+[test guide](tests/VERIFIERS.md) before running a GPU test. The verifier
+drivers are separate from the HTTP server.
 
 ![BugBunny.ai V15 Benchmark Card](docs/benchmark_card.png)
 

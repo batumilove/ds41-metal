@@ -59,6 +59,8 @@ unsent events per request. The server cancels that stream if the buffer
 would overflow or writes keep making no progress for five seconds.
 The engine is free for other work during final delivery of SSE or JSON.
 `finishing` counts those responses until delivery succeeds or fails.
+If a client disconnects during final delivery, the server increments
+`cancelled` and logs a `[delivery]` entry with the request ID.
 When draining traffic, wait for `active`, `paused`, `queued` and `finishing`
 to reach zero.
 

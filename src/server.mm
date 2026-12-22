@@ -829,14 +829,18 @@ struct ClientConnection {
         }
         return sent;
     }
-    bool cancelled() {
+    // The admission callback runs with the gate locked. Keep it read-only.
+    bool cancelled() const {
         if (write_failed) return true;
         char byte;
         ssize_t n = ::recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
         // A non-streaming HTTP client may legitimately half-close its request
         // while still reading the response. Do not discard that response.
         if (n == 0) return cancel_on_eof;
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+        return n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
+    }
+    bool stream_cancelled() {
+        if (cancelled()) return true;
         // A long tool argument may produce no SSE delta until it is complete.
         // Retry buffered bytes at the same boundaries that check for EOF.
         if (!pending.empty()) pending.erase(0, write_now(pending));
@@ -872,6 +876,7 @@ struct ClientConnection {
             return false;
         }
         pending.clear();
+        blocked_since = {};
         return true;
     }
 };
@@ -3498,16 +3503,16 @@ int main(int argc, char** argv) {
                         }
                     }
                     client.cancel_on_eof = creq.stream;
-                    auto cancelled = [&]() { return client.cancelled(); };
                     const bool dual_eligible = dual_request_eligible(creq, pair_enabled);
                     const uint64_t dual_key = dual_eligible ? dual_profile_key(creq) : 0;
                     // A small delta can extend a long cached conversation.
                     // Bound engine use by time slices, not serialized body size.
                     ds41::GateGuard lk(infer_gate, creq.stream || creq.max_tokens <= 4,
                                        ds41::local_chat_inputs(creq.image_urls),
-                                       ds41::fleet_admission(hdr_block), cancelled,
+                                       ds41::fleet_admission(hdr_block), [&] { return client.cancelled(); },
                                        dual_eligible, dual_key);
                     if (!acquired(lk)) { ::close(cfd); return; }
+                    auto cancelled = [&] { return client.stream_cancelled(); };
                     const double wait_s = lk.ticket.wait_s;
                     auto t_tok0 = std::chrono::steady_clock::now();
                     auto raw_ids = tok.encode_chat_v41(
@@ -3546,7 +3551,18 @@ int main(int argc, char** argv) {
                     // engine-owned values before resuming the waiting lane.
                     const auto disk_tokens = eng.kv_disk_last;
                     const double slot_s = lk.ticket.active_seconds();
+                    const auto pauses = lk.ticket.pauses;
                     if (dual_eligible) infer_gate.finish_inference(lk.ticket);
+                    auto delivered = [&] {
+                        if (client.write_failed) {
+                            std::fprintf(stderr, "[delivery] api=chat stream=%d id=%s gen=%d cancelled=1 utc_ms=%lld\n",
+                                         int(creq.stream), req_id.c_str(), st.completion_tokens,
+                                         (long long)ds41::RequestGate::epoch_ms());
+                            return false;
+                        }
+                        lk.result = ds41::RequestGate::Result::Done;
+                        return true;
+                    };
                     if (creq.stream) {
                         if (!st.error_code.empty()) {
                             lk.result = ds41::RequestGate::Result::Error;
@@ -3576,13 +3592,12 @@ int main(int argc, char** argv) {
                         client.send( ubuf);
                         std::string tc_names;
                         for (size_t ti = 0; ti < st.tool_calls.size(); ++ti) { if (ti) tc_names += ","; tc_names += st.tool_calls[ti].name; }
-                        if (client.write_failed) { ::close(cfd); return; }
-                        lk.result = ds41::RequestGate::Result::Done;
+                        if (!delivered()) { ::close(cfd); return; }
                         std::printf("[req] api=chat stream=1 id=%s prompt=%d cached=%d disk=%u imgs=%zu gen=%d finish=%s tools=%zu(%s) decl=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d) utc_ms=%lld paused=%.6fs yields=%u slot=%.6fs decode_paused=%.6fs first_sample=%.6fs encoder_yields=%u\n",
                                     req_id.c_str(), st.prompt_tokens, st.cached_tokens, disk_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(), tc_names.c_str(), creq.tool_names.size(),
                                     wait_s, tok_s, st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
                                     st.mtp_cycles, st.copy_cycles, st.m1_steps,
-                                    (long long)ds41::RequestGate::epoch_ms(), st.pause_s, lk.ticket.pauses,
+                                    (long long)ds41::RequestGate::epoch_ms(), st.pause_s, pauses,
                                     slot_s, st.decode_pause_s, st.first_sample_s, st.encoder_yields);
                         std::fflush(stdout);
                     } else {
@@ -3615,13 +3630,12 @@ int main(int argc, char** argv) {
                         std::string j = "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"message\":" + msg_json + ",\"finish_reason\":\"" + st.finish_reason + "\"}]," + std::string(ubuf) + "}";
                         std::string resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(j.size()) + "\r\n\r\n" + j;
                         client.send( resp);
-                        if (client.write_failed) { ::close(cfd); return; }
-                        lk.result = ds41::RequestGate::Result::Done;
+                        if (!delivered()) { ::close(cfd); return; }
                         std::printf("[req] api=chat stream=0 prompt=%d cached=%d disk=%u imgs=%zu gen=%d finish=%s tools=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d) utc_ms=%lld paused=%.6fs yields=%u slot=%.6fs decode_paused=%.6fs first_sample=%.6fs encoder_yields=%u\n",
                                     st.prompt_tokens, st.cached_tokens, disk_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
                                     wait_s, tok_s, st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
                                     st.mtp_cycles, st.copy_cycles, st.m1_steps,
-                                    (long long)ds41::RequestGate::epoch_ms(), st.pause_s, lk.ticket.pauses,
+                                    (long long)ds41::RequestGate::epoch_ms(), st.pause_s, pauses,
                                     slot_s, st.decode_pause_s, st.first_sample_s, st.encoder_yields);
                         std::fflush(stdout);
                     }

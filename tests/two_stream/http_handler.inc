@@ -5,6 +5,9 @@ static void test_stream_buffer() {
         assert(!::socketpair(AF_UNIX,SOCK_STREAM,0,fds));
         assert(!::setsockopt(fds[0],SOL_SOCKET,SO_SNDBUF,&bytes,sizeof(bytes)));
         assert(!::setsockopt(fds[1],SOL_SOCKET,SO_RCVBUF,&bytes,sizeof(bytes)));
+        timeval timeout{2,0};
+        assert(!::setsockopt(fds[0],SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout)));
+        assert(!::setsockopt(fds[1],SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout)));
         ClientConnection c{fds[0]};
         const int flags=::fcntl(c.fd,F_GETFL);
         assert(flags>=0 && !(flags&O_NONBLOCK));
@@ -20,7 +23,9 @@ static void test_stream_buffer() {
             const auto before=c.pending.size();
             std::string received(first.size()+6-before,'\0');
             assert(::recv(fds[1],received.data(),received.size(),MSG_WAITALL)==ssize_t(received.size()));
-            assert(!c.cancelled() && c.pending.size()<before);
+            c.blocked_since-=std::chrono::seconds(ClientConnection::send_timeout_s+1);
+            assert(!c.cancelled() && c.pending.size()==before);
+            assert(!c.stream_cancelled() && c.pending.size()<before);
             std::thread reader([&] {
                 char buf[2003];
                 ssize_t n;
@@ -28,7 +33,10 @@ static void test_stream_buffer() {
                 assert(n==0);
             });
             assert(c.send("final") && c.pending.empty() && ::fcntl(c.fd,F_GETFL)==flags);
-            assert(!::shutdown(c.fd,SHUT_WR));
+            assert(c.blocked_since==ClientConnection::Clock::time_point{});
+            // Match the handler's terminal close. A half-close can leave
+            // recv waiting for EOF on Darwin after the last byte arrived.
+            assert(!::close(fds[0]));
             reader.join();
             assert(received==first+"secondfinal");
         } else {
@@ -37,12 +45,12 @@ static void test_stream_buffer() {
             } else {
                 // Simulate no progress for a full send timeout.
                 c.blocked_since-=std::chrono::seconds(ClientConnection::send_timeout_s+1);
-                assert(c.cancelled());
+                assert(c.stream_cancelled());
             }
             assert(c.pending.size()<=ClientConnection::max_pending);
             assert(c.cancelled() && c.write_failed && !c.send("final"));
+            ::close(fds[0]);
         }
-        ::close(fds[0]);
         ::close(fds[1]);
     }
     std::puts("Stream partial writes, ordering, descriptor flags, cap and timeout passed");
@@ -134,7 +142,7 @@ static SsePrefixes test_http(const ds41::BPETokenizer& base, bool enable, bool b
             // ordering without a throughput requirement on sanitizer builds.
             assert(!st.cancelled && !st.errors && st.finished<2);
             if (st.finished==1 && st.finishing==1 && !st.active && !st.paused) break;
-            std::this_thread::yield();
+            std::this_thread::sleep_for(1ms);
         }
         assert(infer_gate.try_lock());
         infer_gate.unlock();

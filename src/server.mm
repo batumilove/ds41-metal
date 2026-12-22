@@ -3083,6 +3083,7 @@ int main(int argc, char** argv) {
                             "  --kv-cold-direct-mb <N> Entries at least this large go straight to the cold tier (default: 64)\n"
                             "  --kv-cold-after-s <N>  Idle seconds before a warm entry moves to cold (default: 14400)\n"
                             "  --num-layers <N>       Override layer count (default: 40)\n"
+                            "  --expert-banks <N>     Page original routed weights into N shared banks (default: resident)\n"
                             "  --no-mtp               Disable DSpark MTP speculative decoding\n"
                             "  --dual-decode          Enable exact two-stream target verification and compatible request pairing\n"
                             "  --no-prefill-yield      Disable time sharing of text prefill and decode\n"
@@ -3110,6 +3111,15 @@ int main(int argc, char** argv) {
             else if (a == "--kv-cold-mb" && i + 1 < argc) cfg.kv_cold_bytes = uint64_t(std::max(0, std::atoi(argv[++i]))) << 20;
             else if (a == "--kv-cold-direct-mb" && i + 1 < argc) cfg.kv_cold_direct_bytes = uint64_t(std::max(0, std::atoi(argv[++i]))) << 20;
             else if (a == "--kv-cold-after-s" && i + 1 < argc) cfg.kv_cold_after_s = uint32_t(std::max(0, std::atoi(argv[++i])));
+            else if (a == "--expert-banks") {
+                char* end = nullptr;
+                const long count = i+1<argc ? std::strtol(argv[++i],&end,10) : 0;
+                if (count<1 || count>40 || !end || *end || cfg.expert_banks) {
+                    std::fprintf(stderr,"--expert-banks requires one integer in [1,40]\n");
+                    return 2;
+                }
+                cfg.expert_banks = uint32_t(count);
+            }
             else if (a == "--no-mtp") { use_mtp = false; cfg.load_mtp = false; }
             else if (a == "--dual-decode") cfg.dual_decode = true;
             else if (a == "--no-prefill-yield") cfg.yield_prefill = false;

@@ -6,7 +6,7 @@ LDFLAGS  := -framework Accelerate -framework Metal -framework Foundation -framew
 
 all: build/ds41-server
 
-build/ds41-server: src/request_gate.hpp src/dual_scheduler.hpp src/safetensors.hpp src/metal_ctx.hpp src/arm64_kernels.h src/engram_hash.hpp src/tokenizer.hpp src/vision.hpp src/engine.hpp src/engine.mm src/server.mm src/tool_draft.hpp src/sampling.hpp src/tokenizer_split.mm src/tokenizer_split.hpp shaders/ds41.metal
+build/ds41-server: src/expert_cache.hpp src/expert_pager.hpp src/request_gate.hpp src/dual_scheduler.hpp src/safetensors.hpp src/metal_ctx.hpp src/arm64_kernels.h src/engram_hash.hpp src/tokenizer.hpp src/vision.hpp src/engine.hpp src/engine.mm src/server.mm src/tool_draft.hpp src/sampling.hpp src/tokenizer_split.mm src/tokenizer_split.hpp shaders/ds41.metal
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc src/engine.mm src/server.mm src/tokenizer_split.mm $(LDFLAGS) -o $@
 
@@ -43,9 +43,11 @@ dual-verifier:
 	python3 -B tests/two_stream/generate.py
 	$(CXX) $(CXXFLAGS) $(OBJCXX) -Ibuild/dual -Isrc build/dual/engine.mm src/tokenizer_split.mm tests/two_stream/verify.mm $(LDFLAGS) -o build/dual/verify
 
-.PHONY: slice-verifier
-slice-verifier:
+.PHONY: slice-sources slice-verifier
+slice-sources:
 	python3 -B tests/generate_slice.py
+
+slice-verifier: slice-sources
 	$(CXX) $(CXXFLAGS) -Wno-unused-function $(OBJCXX) -Isrc build/slice/engine.mm src/tokenizer_split.mm build/slice/driver.mm $(LDFLAGS) -o build/slice/verify
 
 .PHONY: partition-verifier test-partition-frame
@@ -67,3 +69,18 @@ prefill-verifier:
 duplex-verifier:
 	python3 -B tests/two_stream/generate.py --drafts
 	$(CXX) $(CXXFLAGS) $(OBJCXX) -Ibuild/duplex -Isrc build/duplex/engine.mm src/tokenizer_split.mm tests/two_stream/duplex.mm $(LDFLAGS) -o build/duplex/verify
+
+.PHONY: test-expert-cache
+test-expert-cache:
+	mkdir -p build
+	$(CXX) -isysroot "$(DS41_SDK_PATH)" -Isrc -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined tests/expert_cache.cpp -o build/expert-cache-test
+	UBSAN_OPTIONS=halt_on_error=1 ./build/expert-cache-test
+
+.PHONY: expert-parity
+expert-parity:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc src/engine.mm src/tokenizer_split.mm tests/expert_parity.mm $(LDFLAGS) -o build/expert-parity
+
+.PHONY: expert-lanes
+expert-lanes: slice-sources
+	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc build/slice/engine.mm src/tokenizer_split.mm tests/expert_lanes.mm $(LDFLAGS) -o build/expert-lanes

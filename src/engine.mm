@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "expert_pager.hpp"
 #include "sampling.hpp"
 #include <algorithm>
 #include <chrono>
@@ -562,6 +563,8 @@ static void load_layer_common(MetalCtx& mtl, const SafetensorsRepo& repo,
     L.shared_w2 = load_fp8(mtl, repo, p + "ffn.shared_experts.w2");
     L.shared_w3 = load_fp8(mtl, repo, p + "ffn.shared_experts.w3");
 
+    // Paged main layers already reference their bounded, shared expert bank.
+    if (L.exp_w1) return;
     const uint32_t E = L.n_routed_experts;
     const size_t w13_e_bytes = size_t(2304) * 2560;
     const size_t s13_e_bytes = size_t(2304) * 160;
@@ -769,6 +772,24 @@ bool DS41Engine::init(const EngineConfig& config) {
     cfg = config;
     auto t0 = std::chrono::steady_clock::now();
     if (!mtl.init(cfg.shader_path.c_str())) return false;
+    const uint64_t budget = mtl.device.recommendedMaxWorkingSetSize;
+    if (!cfg.expert_banks && !paging::fits_resident(cfg.num_layers,budget)) {
+        std::fprintf(stderr,"Invalid layer count or resident experts exceed Metal's working set. "
+                            "Use --expert-banks to enable paging.\n");
+        return false;
+    }
+    if (cfg.expert_banks) {
+        if (!paging::fits_paged(cfg.num_layers,cfg.expert_banks,cfg.max_seq_len,
+                                cfg.max_chunk,mtl.pack_scales,budget)) {
+            std::fprintf(stderr,"Invalid expert bank count, scale mode or Metal working set.\n");
+            return false;
+        }
+        expert_pager = std::make_shared<ExpertPager>(cfg.expert_banks);
+        std::printf("Paged experts: %u banks, %.2f GiB of %.2f GiB Metal budget. "
+                    "Original scales, disk reads on misses.\n",
+                    cfg.expert_banks,double(cfg.expert_banks*paging::bank_bytes)/(1ull<<30),
+                    double(budget)/(1ull<<30));
+    }
     if (!repo.load_index(cfg.model_dir)) {
         std::fprintf(stderr, "Failed to load safetensors index from %s\n", cfg.model_dir.c_str());
         return false;
@@ -800,6 +821,10 @@ bool DS41Engine::init(const EngineConfig& config) {
         L.topk_experts = 6;
 
         std::string p = "layers." + std::to_string(i) + ".";
+        if (expert_pager && !expert_pager->attach(mtl,repo,L,p)) {
+            std::fprintf(stderr,"Invalid paged expert tensors or unavailable files in %s\n",p.c_str());
+            return false;
+        }
         load_layer_common(mtl, repo, p, L);
         if (L.is_kv_source) {
             L.comp_wkv  = load_buf(mtl, repo, p + "attn.compressor.wkv.weight");
@@ -3466,7 +3491,7 @@ bool DS41Engine::init(const EngineConfig& config) {
     b_eng_kv        = mtl.alloc_private_rw(size_t(MC) * 25600 * 2);
     b_gate_scores   = mtl.alloc_private_rw(size_t(MC) * 384 * 4);
     b_pair_tok      = mtl.alloc_private_rw(size_t(MC) * 6 * 4);
-    b_pair_exp      = mtl.alloc_private_rw(size_t(MC) * 6 * 4);
+    b_pair_exp      = expert_pager ? mtl.alloc_shared(size_t(MC) * 6 * 4) : mtl.alloc_private_rw(size_t(MC) * 6 * 4);
     b_pair_w        = mtl.alloc_private_rw(size_t(MC) * 6 * 4);
     b_moe_mid       = mtl.alloc_private_rw(size_t(MC) * 6 * 2304 * 2);
     b_moe_sorted_tok = mtl.alloc_private_rw(size_t(MC) * 6 * 4);
@@ -3474,10 +3499,10 @@ bool DS41Engine::init(const EngineConfig& config) {
     b_moe_pair_to_s  = mtl.alloc_private_rw(size_t(MC) * 6 * 4);
     b_moe_tiles      = mtl.alloc_private_rw((size_t(MC) * 6 / 16 + 512) * 16);
     b_moe_tiles32    = mtl.alloc_private_rw((size_t(MC) * 6 / 32 + 512) * 16);
-    b_moe_ind_w13    = mtl.alloc_private_rw(48);
+    b_moe_ind_w13    = expert_pager ? mtl.alloc_shared(48) : mtl.alloc_private_rw(48);
     b_moe_ind_w2     = mtl.alloc_private_rw(64);
     b_moe_sorted_out = mtl.alloc_private_rw(size_t(MC) * 6 * 5120 * 2);
-    b_moe_dedup      = mtl.alloc_private_rw(32768);
+    b_moe_dedup      = expert_pager ? mtl.alloc_shared(32768) : mtl.alloc_private_rw(32768);
     for (int r = 0; r < 3; ++r) { b_r2_snap_kv[r] = mtl.alloc_shared(12ULL * 512 * 4); b_r2_snap_gt[r] = mtl.alloc_shared(12ULL * 512 * 4); }
     b_sh_mid        = mtl.alloc_private_rw(size_t(MC) * 2304 * 2);
     b_sh_out        = mtl.alloc_private_rw(size_t(MC) * 5120 * 2);
@@ -5617,13 +5642,38 @@ static void encode_residual_strips(MetalCtx& mtl,id<MTLComputeCommandEncoder> en
 static void encode_moe_ffn_concurrent(DS41Engine& eng, id<MTLComputeCommandEncoder> __strong& enc, const LayerWeights& L,
                                       id<MTLBuffer> cur_h, id<MTLBuffer> nxt_pre, id<MTLBuffer> b_post, id<MTLBuffer> b_comb,
                                       id<MTLBuffer> b_x, id<MTLBuffer> b_sub_out, uint32_t M, bool with_hc, bool defer_reduce = false,
-                                      bool has_img = false) {
+                                      bool has_img = false, id<MTLCommandBuffer> __strong* command = nullptr) {
     auto& mtl = eng.mtl;
     auto b_gate_scores = eng.b_gate_scores;
     auto b_pair_tok = eng.b_pair_tok, b_pair_exp = eng.b_pair_exp, b_pair_w = eng.b_pair_w;
     auto b_sh_mid = eng.b_sh_mid, b_sh_out = eng.b_sh_out, b_moe_mid = eng.b_moe_mid;
     MoeGateParams MGP{M, L.n_routed_experts, 5120, L.topk_experts, 1.5f};
     if(mtl.fastgate && (mtl.optimized_experts&2u) && (M>=2 || mtl.ordered) && M<=12) MGP.wide_w2=1;
+
+    // No wait or cache access for the normal resident path or the draft layers.
+    auto page_after_route = [&](bool grouped) {
+        if (!eng.expert_pager || L.topk_experts!=6) return;
+        if (!command || !*command) std::abort();
+        [enc endEncoding];
+        [*command commit];
+        [*command waitUntilCompleted];
+        if ((*command).status != MTLCommandBufferStatusCompleted) {
+            std::fprintf(stderr,"Expert routing failed at layer %d\n",L.layer_id);
+            std::abort();
+        }
+        auto ids = static_cast<uint32_t*>(grouped ? eng.b_moe_dedup.contents : eng.b_pair_exp.contents);
+        const unsigned pairs = M*L.topk_experts;
+        const unsigned n = grouped ? static_cast<uint32_t*>(eng.b_moe_ind_w13.contents)[1] : pairs;
+        if (n>pairs || (grouped && n<L.topk_experts) ||
+            !eng.expert_pager->resolve(L.layer_id,ids,n,grouped ? paging::dedup_words : 1)) {
+            // Fail closed. Never dispatch with missing rows or stale weights.
+            std::fprintf(stderr,"Expert paging failed at layer %d, stopping before dispatch.\n", L.layer_id);
+            std::abort();
+        }
+        *command = [mtl.queue commandBuffer];
+        enc = [*command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (!enc) std::abort();
+    };
 
     // WAVE A (CONCURRENT): hc_ffn_dots + moe_gate_scores + shared_w13!
     if (with_hc) encode_hc_dots(mtl, enc, cur_h, L.hc_ffn_fn, eng.b_inv_rms, eng.b_hc_mixes, M);
@@ -5659,6 +5709,7 @@ static void encode_moe_ffn_concurrent(DS41Engine& eng, id<MTLComputeCommandEncod
         encode_fp8_linear(mtl, enc, b_sh_mid, L.shared_w2, b_sh_out, M);
         if (with_hc) membar(mtl, enc);
 
+        page_after_route(true);
         MoeParams MP13{M, 2304, 5120, L.topk_experts, npairs, 10.0f};
         const bool do69_13=L.gates_paired || (L.view1 && MGP.wide_w2);
         // An expert can receive at most one assignment per input row.
@@ -5708,6 +5759,7 @@ static void encode_moe_ffn_concurrent(DS41Engine& eng, id<MTLComputeCommandEncod
         encode_fp8_linear(mtl, enc, b_sh_mid, L.shared_w2, b_sh_out, M);
         if (with_hc) membar(mtl, enc);
 
+        page_after_route(false);
         bool use_v13_moe = (M >= 256u && !(mtl.stable&2));
         // Tile metadata lives in the decode-only dedup scratch. One trailing
         // tile of at most eight rows per expert fits in 384 * 16 bytes.
@@ -5797,6 +5849,7 @@ static void encode_moe_ffn_concurrent(DS41Engine& eng, id<MTLComputeCommandEncod
         encode_fp8_linear(mtl, enc, b_sh_mid, L.shared_w2, b_sh_out, M);
         if (with_hc) membar(mtl, enc);
 
+        page_after_route(false);
         MoeParams MP{M, 2304, 5120, L.topk_experts, npairs, 10.0f};
         mtl.set_pso(enc, L.gates_paired?PSO_single_gates272:PSO_mxfp4_moe_w13_swiglu);
         mtl.set_buf(enc, b_x, 0, 0);
@@ -6742,7 +6795,7 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
             std::swap(cur_pre, nxt_pre);
 
             bool fused_moe_hc = ((cur_M >= 2u || mtl.ordered) && cur_M <= 12u);
-            encode_moe_ffn_concurrent(*this, enc, L, cur_h, nxt_pre, b_post, b_comb, b_x, b_sub_out, cur_M, true, fused_moe_hc, has_img_in_chunk);
+            encode_moe_ffn_concurrent(*this, enc, L, cur_h, nxt_pre, b_post, b_comb, b_x, b_sub_out, cur_M, true, fused_moe_hc, has_img_in_chunk, &cb);
             membar(mtl, enc);
 
             // Can we fuse FFN hc_post + NEXT layer's hc_attn_rms + hc_pre_rmsnorm(attn_norm)?
@@ -6960,6 +7013,12 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        if (expert_pager && cb.status!=MTLCommandBufferStatusCompleted) {
+            // The paged path has already committed intermediate KV updates.
+            // No caller may sample or reuse a partially completed result.
+            std::fprintf(stderr, "Paged forward failed at the final Metal submission.\n");
+            std::abort();
+        }
         if (eng_grp) dispatch_group_wait(eng_grp, DISPATCH_TIME_FOREVER);
         if(short113 && cb.status!=MTLCommandBufferStatusCompleted){
             std::fprintf(stderr,"Metal interval search failed. %s\n",cb.error.localizedDescription.UTF8String);
@@ -9043,7 +9102,7 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
             std::swap(cur_pre, nxt_pre);
 
             bool fused_moe_hc = ((cur_M >= 2u || mtl.ordered) && cur_M <= 12u);
-            encode_moe_ffn_concurrent(*this, enc, L, cur_h, nxt_pre, b_post, b_comb, b_x, b_sub_out, cur_M, true, fused_moe_hc, has_img_in_chunk);
+            encode_moe_ffn_concurrent(*this, enc, L, cur_h, nxt_pre, b_post, b_comb, b_x, b_sub_out, cur_M, true, fused_moe_hc, has_img_in_chunk, &cb);
             membar(mtl, enc);
 
             // Can we fuse FFN hc_post + NEXT layer's hc_attn_rms + hc_pre_rmsnorm(attn_norm)?
@@ -9269,6 +9328,12 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
         spare.projected=true;
         [cb commit];
         [cb waitUntilCompleted];
+        if (expert_pager && cb.status!=MTLCommandBufferStatusCompleted) {
+            // The paged path has already committed intermediate KV updates.
+            // No caller may sample or reuse a partially completed result.
+            std::fprintf(stderr, "Paged forward failed at the final Metal submission.\n");
+            std::abort();
+        }
         if (eng_grp) dispatch_group_wait(eng_grp, DISPATCH_TIME_FOREVER);
         probe_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime)*1e3;
         if (cb.status!=MTLCommandBufferStatusCompleted) std::abort();

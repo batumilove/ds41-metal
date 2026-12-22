@@ -414,6 +414,7 @@ struct EngineConfig {
     // remains serial unless its request-level rendezvous is enabled.
     bool dual_decode = false;
     uint32_t max_chunk = 8192;
+    uint32_t expert_banks = 0; // 0 keeps the original fully resident path.
     std::vector<int32_t> shortlist_ids;
 };
 
@@ -444,6 +445,7 @@ struct DS41Engine {
     bool parallel_top3=true, fast_attention=true;
     EngineConfig cfg;
     MetalCtx mtl;
+    std::shared_ptr<struct ExpertPager> expert_pager;
     SafetensorsRepo repo;
     EngramHasher engram;
     VisionEncoder vision;

@@ -583,6 +583,7 @@ struct DS41Engine {
     std::vector<KvDiskEntry> kv_disk_index;
     // Protected by kv_disk_mu. Coalesce spills before GPU staging or SSD I/O.
     std::unordered_map<std::string, std::vector<int32_t>> kv_disk_pending;
+    std::condition_variable kv_disk_pending_cv;
     std::string kv_fingerprint;
     bool kv_disk_on = false;
     uint32_t kv_disk_last = 0;   // tokens restored from disk by the most recent prefix lookup

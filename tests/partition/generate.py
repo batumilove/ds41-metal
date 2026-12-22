@@ -45,8 +45,9 @@ s=once(s,'        mtl.ordered=(return_all_logits || gpu_ms_out!=nullptr) && M<=1
 s=once(s,'bool overlap_l14 = (cfg.num_layers > 14);',
          'bool overlap_l14 = (cfg.num_layers > 14 || cfg.num_layers == 4);')
 s=once(s,'b_x             = mtl.alloc_private_rw','b_x             = mtl.alloc_shared')
-s=once(s,'        if(short113 && cb.status!=MTLCommandBufferStatusCompleted){',
-         '''        if(cb.status!=MTLCommandBufferStatusCompleted)std::abort();
+s=once(s,'        if (eng_grp) dispatch_group_wait(eng_grp, DISPATCH_TIME_FOREVER);\n        if(short113 && cb.status!=MTLCommandBufferStatusCompleted){',
+         '''        if (eng_grp) dispatch_group_wait(eng_grp, DISPATCH_TIME_FOREVER);
+        if(cb.status!=MTLCommandBufferStatusCompleted)std::abort();
         if(short113 && cb.status!=MTLCommandBufferStatusCompleted){''')
 needle='''            } else if (i == 14 && overlap_l14) {
                 [enc endEncoding];

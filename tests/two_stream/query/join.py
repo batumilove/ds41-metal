@@ -20,10 +20,11 @@ def joined(h,s):
     a=s[start:end]
     # Reject invalid positions before the engram lookup. Check subtraction to
     # avoid wrapping the sum near UINT32_MAX, even on the control path.
-    a=once(a,'start_pos+split>cfg.max_seq_len ||\n            other_start+(M-split)>cfg.max_seq_len',
-           '''start_pos>=cfg.max_seq_len ||
+    guard='''start_pos>=cfg.max_seq_len ||
             other_start>=cfg.max_seq_len || split>cfg.max_seq_len-start_pos ||
-            M-split>cfg.max_seq_len-other_start''')
+            M-split>cfg.max_seq_len-other_start'''
+    if a.count(guard) != 1:
+        raise RuntimeError('paired position guard changed')
     cb='        id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];'
     a=once(a,cb,cb+'''
         if (join_query) {

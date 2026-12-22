@@ -68,7 +68,7 @@ def summarize(paths):
         assert layout not in layouts
         layouts.add(layout)
         all_rows.extend(rows)
-        info[path.name]=dict(sha256=sha256(data).hexdigest(),layout=layout,**result(rows))
+        info[str(path)]=dict(sha256=sha256(data).hexdigest(),layout=layout,**result(rows))
     assert layouts=={0,14,20}
     rows=len(paths)*2*len(contexts)*(2+sum(sum(s) for s in shapes))
     return dict(scope='Four-layer target and full head, synthetic KV histories and prescribed widths. Serial runs first. The two paired paths alternate order. No fleet capacity or generation claim.',

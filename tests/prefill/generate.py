@@ -27,8 +27,9 @@ for condition, name in [('const bool short_prefill = ', 'short_dispatches'),
     impl = once(impl, original, original.replace(condition, condition+'!eng.original_experts && ') +
                 '\n        if ('+selector+') ++eng.'+name+';')
 impl = once(impl,'b_x             = mtl.alloc_private_rw','b_x             = mtl.alloc_shared')
-impl = once(impl,'        if(short113 && cb.status!=MTLCommandBufferStatusCompleted){',
-            '''        if (cb.status != MTLCommandBufferStatusCompleted) std::abort();
+impl = once(impl,'        if (eng_grp) dispatch_group_wait(eng_grp, DISPATCH_TIME_FOREVER);\n        if(short113 && cb.status!=MTLCommandBufferStatusCompleted){',
+            '''        if (eng_grp) dispatch_group_wait(eng_grp, DISPATCH_TIME_FOREVER);
+        if (cb.status != MTLCommandBufferStatusCompleted) std::abort();
         if(short113 && cb.status!=MTLCommandBufferStatusCompleted){''')
 (out/'engine.hpp').write_text(header)
 (out/'engine.mm').write_text(impl)

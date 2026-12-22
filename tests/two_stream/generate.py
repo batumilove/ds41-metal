@@ -94,8 +94,9 @@ dual = decl.replace('int32_t paired(', 'int32_t DS41Engine::paired(')+''' {
     @autoreleasepool {
         if (!split || split>=M || M>12 || M>cfg.max_chunk || has_mtp || !cfg.load_lm_head ||
             spare.kv.size()!=kv_caches.size() || !spare.hidden || !spare.mtp_x ||
-            !b_main_hidden || !b_mtp_main_x || start_pos+split>cfg.max_seq_len ||
-            other_start+(M-split)>cfg.max_seq_len || !second_topk || !second_rows)
+            !b_main_hidden || !b_mtp_main_x || start_pos>=cfg.max_seq_len ||
+            other_start>=cfg.max_seq_len || split>cfg.max_seq_len-start_pos ||
+            M-split>cfg.max_seq_len-other_start || !second_topk || !second_rows)
             return -1;
         auto t0 = std::chrono::steady_clock::now();
         const bool return_all_logits=true, seed_mtp_kv=false, greedy_only=false;

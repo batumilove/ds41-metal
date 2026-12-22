@@ -820,6 +820,8 @@ static void mark_generation_error(GenStats& st, const char* code) {
 static std::string model_output_error_json(const GenStats& st) {
     if(st.error_code=="output_projection_failed")
         return R"({"type":"server_error","code":"output_projection_failed","message":"The model output could not be computed."})";
+    if(st.error_code=="encoder_checkpoint_failed")
+        return R"({"type":"server_error","code":"encoder_checkpoint_failed","message":"The inference encoder checkpoint failed."})";
     const char* message = st.error_code == "generation_loop" ? "The inference model produced a repetition loop." :
                           st.error_code == "invalid_utf8" ? "The inference model produced invalid text encoding." :
                           "The inference model produced an invalid tool call.";

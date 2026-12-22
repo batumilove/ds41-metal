@@ -7992,7 +7992,7 @@ bool DS41Engine::kv_disk_store(KVSnapshot& snap, bool wait) {
         return false;
     }
     {
-        std::lock_guard<std::mutex> lk(kv_disk_mu);
+        std::unique_lock<std::mutex> lk(kv_disk_mu);
         for (const auto& e : kv_disk_index)
             if (e.tokens == snap.tokens) {
                 snap.disk_path = e.path;
@@ -8002,19 +8002,27 @@ bool DS41Engine::kv_disk_store(KVSnapshot& snap, bool wait) {
         if (!added) {
             if (pending->second != snap.tokens) return false;
             snap.disk_path = final_path;
-            return true;
+            if (!wait) return true;
+            while (kv_disk_pending.find(final_path) != kv_disk_pending.end())
+                kv_disk_pending_cv.wait(lk);
+            for (const auto& e : kv_disk_index)
+                if (e.path == final_path) return true;
+            snap.disk_path.clear();
+            return false;
         }
     }
     struct stat occupied {};
     if (::lstat(final_path.c_str(), &occupied) == 0 || errno != ENOENT) {
         std::lock_guard<std::mutex> lk(kv_disk_mu);
         kv_disk_pending.erase(final_path);
+        kv_disk_pending_cv.notify_all();
         return false;
     }
     id<MTLBuffer> payload = kv_disk_serialize(snap);
     if (!payload) {
         std::lock_guard<std::mutex> lk(kv_disk_mu);
         kv_disk_pending.erase(final_path);
+        kv_disk_pending_cv.notify_all();
         std::printf("[kv-disk] could not serialise an entry of %zu tokens\n", snap.tokens.size());
         return false;
     }
@@ -8053,6 +8061,7 @@ bool DS41Engine::kv_disk_store(KVSnapshot& snap, bool wait) {
         {
             std::lock_guard<std::mutex> lk(kv_disk_mu);
             kv_disk_pending.erase(final_path);
+            kv_disk_pending_cv.notify_all();
             if (!ok) {
                 std::printf("[kv-disk] write failed: %s\n", kv_basename(final_path).c_str());
                 return false;
@@ -8403,8 +8412,9 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
     @autoreleasepool {
         if (!split || split>=M || M>12 || M>cfg.max_chunk || !has_mtp || !cfg.load_lm_head ||
             spare.kv.size()!=kv_caches.size() || !spare.hidden || !spare.mtp_x ||
-            !b_main_hidden || !b_mtp_main_x || start_pos+split>cfg.max_seq_len ||
-            other_start+(M-split)>cfg.max_seq_len || !second_topk || !second_rows)
+            !b_main_hidden || !b_mtp_main_x || start_pos>=cfg.max_seq_len ||
+            other_start>=cfg.max_seq_len || split>cfg.max_seq_len-start_pos ||
+            M-split>cfg.max_seq_len-other_start || !second_topk || !second_rows)
             return -1;
         auto t0 = std::chrono::steady_clock::now();
         const bool return_all_logits=true, seed_mtp_kv=false, greedy_only=false;

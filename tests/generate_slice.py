@@ -30,8 +30,8 @@ for before, after in [
     ('uint32_t slot = uint32_t(i - 37);','uint32_t slot = uint32_t(i - (cfg.num_layers-3));'),
     ('i + 1 == 37 || i + 1 == 38 || i + 1 == 39','i + 1 >= cfg.num_layers-3'),
     ('has_mtp && cfg.num_layers==40 && !order235.empty()','has_mtp && !order235.empty()'),
-    ('if(short113 && cb.status!=MTLCommandBufferStatusCompleted){',
-     'if(cb.status!=MTLCommandBufferStatusCompleted) std::abort();\n        if(short113 && cb.status!=MTLCommandBufferStatusCompleted){')
+    ('        if (eng_grp) dispatch_group_wait(eng_grp, DISPATCH_TIME_FOREVER);\n        if(short113 && cb.status!=MTLCommandBufferStatusCompleted){',
+     '        if (eng_grp) dispatch_group_wait(eng_grp, DISPATCH_TIME_FOREVER);\n        if(cb.status!=MTLCommandBufferStatusCompleted) std::abort();\n        if(short113 && cb.status!=MTLCommandBufferStatusCompleted){')
 ]:
     engine=once(engine,before,after)
 server=server[:server.index('int main(int argc, char** argv)')]

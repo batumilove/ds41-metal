@@ -96,8 +96,14 @@ dual = decl.replace('int32_t paired(', 'int32_t DS41Engine::paired(')+''' {
             spare.kv.size()!=kv_caches.size() || !spare.hidden || !spare.mtp_x ||
             !b_main_hidden || !b_mtp_main_x || start_pos>=cfg.max_seq_len ||
             other_start>=cfg.max_seq_len || split>cfg.max_seq_len-start_pos ||
-            M-split>cfg.max_seq_len-other_start || !second_topk || !second_rows)
+            M-split>cfg.max_seq_len-other_start || !second_topk || !second_rows ||
+            !token_ids || radius113!=0.f)
             return -1;
+        // A gap cannot be recovered by ordinary forward(), which would
+        // fill missing history with padding. Reject before changing either lane.
+        if (live_tokens.size()<start_pos || spare.live.size()<other_start ||
+            engram.seq_cache.size()<start_pos || spare.seq.size()<other_start)
+            return -2;
         auto t0 = std::chrono::steady_clock::now();
         const bool return_all_logits=true, seed_mtp_kv=false, greedy_only=false;
         constexpr int ced_mode=0;
@@ -119,7 +125,6 @@ dual = decl.replace('int32_t paired(', 'int32_t DS41Engine::paired(')+''' {
             // step is authoritative at its committed position, so discard
             // that tail before appending this step's rows.
             if (live.size() > pos) live.resize(pos);
-            if (live.size()!=pos) std::abort();
             live.insert(live.end(),token_ids+a,token_ids+a+w);
             if (lane) engram.seq_cache.swap(spare.seq);
             engram.update_tokens(token_ids+a,w,pos);
@@ -132,6 +137,12 @@ dual = decl.replace('int32_t paired(', 'int32_t DS41Engine::paired(')+''' {
         }
 '''
 dual += piece('        std::memcpy([b_tok_ids contents]', '        id<MTLBuffer> shared_comp_kv')
+encoder = '        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];'
+dual = once(dual,encoder,encoder+'''
+        if (!enc) {
+            mtl.ordered=false;
+            return -2;
+        }''')
 dual += '''        id<MTLBuffer> comp[2]={b_dummy,b_dummy}, index[2]={b_dummy,b_dummy};
         uint32_t topk[2]={0,0};
         bool ready[2]={false,false}, pre_already_ready=false, ced_encoder_only=false;
@@ -200,8 +211,11 @@ if drafts:
     # draft path. It receives the same pending/discarded counts as in serial.
     marker='        [enc endEncoding];\n        [cb commit];'
     dual=once(dual,marker,'''        [enc endEncoding];
-        if(!mtp_main_x_ready || !spare.hidden || !spare.mtp_x) std::abort();
         auto blit=[cb blitCommandEncoder];
+        if (!mtp_main_x_ready || !blit) {
+            mtl.ordered=false;
+            return -2;
+        }
         [blit copyFromBuffer:b_main_hidden sourceOffset:split*15360u*2u
                     toBuffer:spare.hidden destinationOffset:0 size:(M-split)*15360u*2u];
         [blit copyFromBuffer:b_mtp_main_x sourceOffset:split*5120u*2u
@@ -232,7 +246,19 @@ serial = once(serial, marker, marker+timing+'''
             if (c.status!=MTLCommandBufferStatusCompleted) std::abort();
             probe_gpu_ms += (c.GPUEndTime-c.GPUStartTime)*1e3;
         }''')
-dual = once(dual, marker, marker+timing)
+# A failed shared command can leave both histories partially updated.
+# The paired pass always uses full scores, so no interval-index restoration.
+a=dual.index('        if(short113 && cb.status!=MTLCommandBufferStatusCompleted){')
+b=dual.index('        double ms = std::chrono',a)
+dual=dual[:a]+r'''        probe_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime)*1e3;
+        const auto* ids=static_cast<const int32_t*>(b_argmax.contents);
+        if (cb.status!=MTLCommandBufferStatusCompleted ||
+            std::any_of(ids,ids+M,[](int32_t id){ return uint32_t(id)>=129280u; })) {
+            std::fprintf(stderr,"[dual] Metal verification failed, discarding both sequences\n");
+            mtl.ordered=false;
+            return -2;
+        }
+'''+dual[b:]
 s = s[:forward]+serial+dual+s[end:]
 # Same output observation buffer for both methods, after the last RMS.
 s = once(s,'b_x             = mtl.alloc_private_rw','b_x             = mtl.alloc_shared')

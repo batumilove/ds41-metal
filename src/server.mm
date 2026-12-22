@@ -578,8 +578,16 @@ static uint64_t dual_profile_key(const ChatReq& r) {
     return h;
 }
 
+template<class Engine>
+static bool dual_scheduler_enabled(const Engine& eng, bool use_mtp) {
+    return eng.cfg.dual_decode && eng.cfg.yield_prefill && use_mtp && eng.has_mtp &&
+           eng.second_topk && eng.second_rows;
+}
+
 static bool dual_request_eligible(const ChatReq& r, bool enabled) {
-    return enabled && r.image_urls.empty() && r.tool_names.empty() && r.profile.mtp &&
+    // Tools, their schemas and DSML parsing belong to the request. Only
+    // straight neural verification rows will ever enter the shared pass.
+    return enabled && r.image_urls.empty() && r.profile.mtp &&
            r.max_tokens >= 8 && r.temperature >= 0.f && r.top_p > 0.f;
 }
 
@@ -846,6 +854,8 @@ static void mark_generation_error(GenStats& st, const char* code) {
 }
 
 static std::string model_output_error_json(const GenStats& st) {
+    if(st.error_code=="paired_verification_failed")
+        return R"({"type":"server_error","code":"paired_verification_failed","message":"The shared model verification failed."})";
     if(st.error_code=="output_projection_failed")
         return R"({"type":"server_error","code":"output_projection_failed","message":"The model output could not be computed."})";
     if(st.error_code=="encoder_checkpoint_failed")
@@ -1194,7 +1204,8 @@ inline Action plan(const Point *d,int w,int cap,int maxrows){
 }
 
 
-static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& tok,
+template<class Engine>
+static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
                              const std::vector<int32_t>& prompt_ids, int max_tokens,
                              float temperature, float top_p, bool use_mtp, bool use_prefix_cache,
                              bool start_in_think,
@@ -1432,7 +1443,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     // The shared image mask is regenerated on each chunk. Never interrupt
     // the vision encoder, a verification tree, rollback, sampler or snapshot.
     auto offer_turn = [&]() {
-        if (owner && eng.cfg.yield_prefill &&
+        if (owner && eng.cfg.yield_prefill && !(dual && dual->waiting()) &&
             owner->gate.yield_if_due(owner->ticket, [&]{ return eng.exchange_prefill_sequence(); })) {
             configure();
             st.pause_s = owner->ticket.paused_s;
@@ -1861,6 +1872,14 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     float alt_cal_den[3] = {4.0f, 4.0f, 4.0f};
     uint32_t tree_tries = 0, tree_hits = 0, tree_bg_hits = 0;
 
+    if (owner && dual && use_mtp && eng.has_mtp && eng.cfg.yield_prefill)
+        owner->ticket.decoding = true;
+    auto finish_turn = [&]() {
+        if (dual && owner && dual->waiting()) {
+            dual->finish_turn(eng, *owner);
+            configure();
+        }
+    };
     bool allow_tree = opts.sample_tree > 0 || (greedy && opts.sample_tree == 0);
     while (keep_going && st.completion_tokens < max_tokens && pos + 14 < eng.cfg.max_seq_len) {
         if (stopped()) return st;
@@ -2321,43 +2340,39 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                 }
                 double fwd_ms = 0.0;
                 DualPairStep dual_step;
-                auto finish_dual_step = [&]() {
-                    if (dual_step.valid() && dual && owner) {
-                        dual->after_commit(eng, *owner, dual_step);
-                        dual_step = DualPairStep{};
-                        verify_base = 0;
-                    }
-                };
-                // Fused bf16_head_fast_argmax_m2..m12 when greedy (+ V15 1-level tree mode when n_alt > 0)!
                 if (stopped()) return st;
-                // Keep every row required by the existing nucleus proof
-                // and by the predictor, including all complete score ties.
-                eng.radius113=(!dyn_vocab && !greedy && temperature>1.e-4f &&
-                    temperature<=.45f && top_p>0.f && top_p<1.f) ?
-                    std::max(2.45f,22.125f*temperature):0.f;
                 if (dual && owner && owner->ticket.dual_eligible && !used_copy_only && n_alt == 0 &&
                     !seed_copy_mtp && M_ver <= 12u) {
-                    dual_step = dual->begin(eng, *owner, verify_in, M_ver, pos_before,
-                                            owner->ticket.dual_key);
-                } else if (dual && owner) {
-                    dual->decline_if_waiting(eng, *owner);
+                    // A shared verification always needs full, stable score
+                    // rows. The serial low-temperature projection index is
+                    // scratch state which a sequence exchange invalidates.
+                    eng.radius113 = 0.f;
+                    dual_step = dual->begin(eng, *owner, verify_in, M_ver, pos_before);
+                    if (stopped()) return st;
+                    if (dual_step.role == DualPairStep::Failed) {
+                        mark_generation_error(st,"paired_verification_failed");
+                        return st;
+                    }
                 }
+                verify_base = dual_step.row_base;
                 if (dual_step.valid()) {
-                    verify_base = dual_step.row_base;
                     fwd_ms = dual_step.gpu_ms;
                 } else {
-                    verify_base = 0;
+                    eng.radius113=(!dyn_vocab && !greedy && temperature>1.e-4f &&
+                        temperature<=.45f && top_p>0.f && top_p<1.f) ?
+                        std::max(2.45f,22.125f*temperature):0.f;
                     eng.forward(verify_in, M_ver, pos_before, true, seed_copy_mtp, &fwd_ms, greedy, -1, nullptr, 0, 0,
                                 (n_alt > 0 ? M_trunk : 0u), uint32_t(branch_index+1));
                 }
                 eng.radius113=0.f;
                 if(eng.failed113){
                     mark_generation_error(st,"output_projection_failed");
-                    finish_dual_step();
                     return st;
                 }
 
-                update_lat(int(M_ver), fwd_ms);
+                // A paired pass contains another request's work. Keep
+                // the per-width serial cost estimator uncontaminated.
+                if (!dual_step.valid()) update_lat(int(M_ver), fwd_ms);
                 if (dyn_vocab) for(uint32_t u=0;u<M_ver;++u)expand_proposals(u);
 
 
@@ -2399,7 +2414,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                 bool all_ok = true;
                 for (int k = 0; k < n_draft; ++k) {
                     int32_t target_tok = verify_slot(uint32_t(k));
-                    if(target_tok<0){mark_generation_error(st,"output_projection_failed");finish_dual_step();return st;}
+                    if(target_tok<0){mark_generation_error(st,"output_projection_failed");return st;}
                     bool hit = (target_tok == drafts[k]);
                     if(!hit)learn_unused(k,n_draft,n_alt>0 && k<=branch_index);
                     else if(k==branch_index && n_alt>0)learn_unused(k,k,true);
@@ -2461,7 +2476,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                             } else {
                                 const uint32_t leaf_slot = M_trunk + uint32_t(hit_alt);
                                 int32_t leaf_next = verify_slot(leaf_slot);
-                                if(leaf_next<0){mark_generation_error(st,"output_projection_failed");finish_dual_step();return st;}
+                                if(leaf_next<0){mark_generation_error(st,"output_projection_failed");return st;}
                                 next_tok = leaf_next;
                                 if (use_shortlist && leaf_next >= 0 && leaf_next < 129280 && !eng.in_shortlist[size_t(leaf_next)]) {
                                     if (++oos_gen_cnt >= 4) use_shortlist = false;
@@ -2474,7 +2489,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                             next_tok = target_tok;
                             if (!emit_tok(next_tok)) cont = false;
                             pos = pos_before + uint32_t(accepted + 1);
-                            eng.rollback_r2_tail(uint32_t(accepted), (pos & 1u) != 0u);
+                            eng.rollback_r2_tail(verify_base + uint32_t(accepted), (pos & 1u) != 0u);
                             // This branch has neither a committed alternate
                             // leaf nor a match. Count rejected trunk rows only.
                             if(cont && ran_mtp && !used_copy_only && pos>pos_before && pos-pos_before<M_trunk)
@@ -2489,14 +2504,14 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                 }
                 if (all_ok && cont) {
                     int32_t bonus = verify_slot(uint32_t(n_draft));
-                    if(bonus<0){mark_generation_error(st,"output_projection_failed");finish_dual_step();return st;}
+                    if(bonus<0){mark_generation_error(st,"output_projection_failed");return st;}
                     next_tok = bonus;
                     if (!emit_tok(next_tok)) cont = false;
                     pos = pos_before + M_trunk;
                 }
                 // Update rolling MTP throughput & high-entropy circuit breaker
                 if (ran_mtp) prev_mtp_accepted = accepted;
-                if (ran_mtp && fwd_ms > 10.0 && fwd_ms < 150.0) {
+                if (ran_mtp && !dual_step.valid() && fwd_ms > 10.0 && fwd_ms < 150.0) {
                     float step_rate = float(accepted + 1) /
                         float(draft_ms + fwd_ms);
                     ema_mtp_rate = 0.85f * ema_mtp_rate + 0.15f * step_rate;
@@ -2513,15 +2528,17 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                     pending_mh_cnt = pos - pos_before;
                     pending_mh_base = pos_before;
                 }
-                finish_dual_step();
+                verify_base = 0;
+                // A terminal request releases the gate after finalizing its
+                // own output. Don't park it again for another peer step.
                 if (!cont) break;
+                finish_turn();
                 continue;
             }
         }
 
         // Fast bare-metal M=1 decode step (fused fast argmax when greedy!)
         uint32_t pos_before = pos;
-        if (dual && owner) dual->decline_if_waiting(eng, *owner);
         if (use_mtp && eng.has_mtp && pending_mh_cnt) eng.flush_mtp(pending_mh_cnt,pending_mh_base);
         double m1_ms = 0.0;
         if (stopped()) return st;
@@ -2541,6 +2558,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
         pending_reject=0;
         pending_mh_cnt = 0; // already seeded mtp_kv_caches in forward()!
         if (!emit_tok(next_tok)) break;
+        finish_turn();
     }
 
     if (stopped()) return st;
@@ -2593,6 +2611,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     }
 
     st.decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
+    if (owner) st.pause_s = owner->ticket.paused_s;
     st.decode_pause_s = st.pause_s - prefill_pause_s; // public generation rate uses full wall time
     if (cnt_ver >= 10) {
         std::printf("[cal] avgM=%.2f lat=(%.1f+%.1f*(M-1),d=%.1f) | ",
@@ -3253,10 +3272,11 @@ int main(int argc, char** argv) {
         kv_sa.sa_flags = 0;
         ::sigaction(SIGTERM, &kv_sa, nullptr);
         ::sigaction(SIGINT, &kv_sa, nullptr);
+        const bool pair_enabled = dual_scheduler_enabled(eng, use_mtp);
         std::printf("ds41-metal server ready on http://%s:%d (layers=%d, mtp=%d, ced=%d, max_seq=%u, auth=%d, dual_primitive=%d, dual_scheduler=%s)\n",
                     host.c_str(), port, cfg.num_layers, int(eng.has_mtp && use_mtp), int(cfg.ced_prefill),
                     cfg.max_seq_len, int(!api_key.empty()), int(cfg.dual_decode && eng.second_topk && eng.second_rows),
-                    (cfg.dual_decode && eng.second_topk && eng.second_rows) ? "paired-compatible" : "serial");
+                    pair_enabled ? "paired-compatible" : "serial");
         std::fflush(stdout);
 
         std::signal(SIGPIPE, SIG_IGN);
@@ -3420,12 +3440,12 @@ int main(int argc, char** argv) {
                     }
                     client.cancel_on_eof = creq.stream;
                     auto cancelled = [&]() { return client.cancelled(); };
-                    const bool dual_eligible = dual_request_eligible(creq, cfg.dual_decode);
+                    const bool dual_eligible = dual_request_eligible(creq, pair_enabled);
                     const uint64_t dual_key = dual_eligible ? dual_profile_key(creq) : 0;
                     // A small delta can extend a long cached conversation.
                     // Bound engine use by time slices, not serialized body size.
                     ds41::GateGuard lk(infer_gate, creq.stream || creq.max_tokens <= 4,
-                                       ds41::local_chat_inputs(creq.image_urls) || dual_eligible,
+                                       ds41::local_chat_inputs(creq.image_urls),
                                        ds41::fleet_admission(hdr_block), cancelled,
                                        dual_eligible, dual_key);
                     if (!acquired(lk)) { ::close(cfd); return; }

@@ -1,139 +1,308 @@
 #include "dual_scheduler.hpp"
 #include <cassert>
 #include <chrono>
+#include <cstdio>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
+using namespace std::chrono_literals;
+using Gate = ds41::RequestGate;
+using Guard = ds41::GateGuard;
+
 struct FakeEngine {
-    struct { bool dual_decode = false; } cfg;
-    int lane = 0;
-    int exchanges = 0;
-    int paired_calls = 0;
+    struct { bool dual_decode = true; } cfg;
+    int lane = 0, exchanges = 0, calls = 0;
+    bool decline = false;
+    uint32_t pos[2]{}, split = 0;
     std::vector<int32_t> packed;
-    FakeEngine() { cfg.dual_decode = true; }
     bool exchange_prefill_sequence() { lane ^= 1; ++exchanges; return true; }
-    int32_t paired(const int32_t* ids, uint32_t n, uint32_t, uint32_t split, uint32_t, double* ms) {
-        ++paired_calls;
+    int32_t paired(const int32_t* ids, uint32_t n, uint32_t start, uint32_t width,
+                   uint32_t other, double* ms) {
+        ++calls;
+        assert(width >= 2 && n >= width+2 && n <= 12);
+        if (decline) return -1;
+        pos[lane] = start;
+        pos[1-lane] = other;
+        split = width;
         packed.assign(ids, ids+n);
-        assert(split > 0 && split < n);
-        if (ms) *ms = 1.25;
+        *ms = 1.25;
         return 0;
     }
 };
 
-static void test_pair_handoff() {
-    ds41::RequestGate gate(std::chrono::seconds(2), std::chrono::seconds(1),
-                           std::chrono::seconds(1), 15, 5);
-    DualPairCoordinator coord;
-    FakeEngine engine;
-    DualPairStep first, second;
-    int32_t a[] = {1,2,3};
-    int32_t b[] = {4,5};
-
-    std::thread ta([&] {
-        ds41::GateGuard g(gate, true, true, false, {}, true, 7);
-        assert(g.acquired);
-        first = coord.begin(engine, g, a, 3, 10, 7);
-        assert(first.role == DualPairStep::First);
-        assert(first.row_base == 2 && first.gpu_ms == 1.25);
-        coord.after_commit(engine, g, first);
-    });
-    std::thread tb([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        ds41::GateGuard g(gate, true, true, false, {}, true, 7);
-        assert(g.acquired);
-        second = coord.begin(engine, g, b, 2, 20, 7);
-        assert(second.role == DualPairStep::Second);
-        assert(second.row_base == 0 && second.gpu_ms == 1.25);
-        coord.after_commit(engine, g, second);
-    });
-    ta.join();
-    tb.join();
-    assert(engine.paired_calls == 1);
-    assert((engine.packed == std::vector<int32_t>{4,5,1,2,3}));
-    assert(coord.paired_count() == 1);
+static void queued(Gate& gate, unsigned n) {
+    auto deadline = Gate::Clock::now() + 3s;
+    while (gate.status().queued != n) {
+        assert(Gate::Clock::now() < deadline);
+        std::this_thread::yield();
+    }
 }
 
-static void test_decline_handshake() {
-    ds41::RequestGate gate(std::chrono::seconds(2), std::chrono::seconds(1),
-                           std::chrono::seconds(1), 15, 5);
+static void test_no_wait() {
+    Gate gate;
+    Guard g(gate, true, true, false, {}, true, 7);
+    g.ticket.decoding = true;
     DualPairCoordinator coord;
-    FakeEngine engine;
-    DualPairStep first;
-    int32_t a[] = {1,2};
-    std::thread ta([&] {
-        ds41::GateGuard g(gate, true, true, false, {}, true, 9);
-        assert(g.acquired);
-        first = coord.begin(engine, g, a, 2, 10, 9);
-        assert(first.role == DualPairStep::None);
-    });
-    std::thread tb([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        ds41::GateGuard g(gate, true, true, false, {}, true, 9);
-        assert(g.acquired);
-        coord.decline_if_waiting(engine, g);
-    });
-    ta.join();
-    tb.join();
-    assert(engine.paired_calls == 0);
+    FakeEngine e;
+    int32_t ids[] = {1, 2};
+    auto start = Gate::Clock::now();
+    for (int i=0; i<4; ++i)
+        assert(!coord.begin(e, g, ids, 2, 10).valid());
+    const auto elapsed = Gate::Clock::now() - start;
+    // The old timed rendezvous cost a full second for four lone proposals.
+    assert(elapsed < 500ms && !coord.waiting() && !e.exchanges && !e.calls);
+    assert(!coord.paired_count() && !coord.declined_count());
+    std::printf("four solo proposals %.3f ms\n", Gate::seconds(elapsed)*1000);
 }
 
-static void test_incompatible_request_stays_serial() {
-    ds41::RequestGate gate(std::chrono::seconds(2), std::chrono::seconds(1),
-                           std::chrono::seconds(1), 15, 5);
+static void test_repeated_pairs() {
+    Gate gate;
+    FakeEngine e;
     DualPairCoordinator coord;
-    FakeEngine engine;
-    DualPairStep first, second;
-    int32_t a[] = {1,2};
-    int32_t b[] = {3,4};
-    std::thread ta([&] {
-        ds41::GateGuard g(gate, true, true, false, {}, true, 11);
-        assert(g.acquired);
-        first = coord.begin(engine, g, a, 2, 10, 11);
-        assert(!first.valid());
-    });
-    std::thread tb([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        ds41::GateGuard g(gate, true, true, false, {}, true, 12);
-        assert(g.acquired);
-        second = coord.begin(engine, g, b, 2, 20, 12);
-        assert(!second.valid());
-    });
-    ta.join();
-    tb.join();
-    assert(engine.paired_calls == 0);
+    constexpr int rounds = 200;
+    auto width = [](int i) { return 2u + unsigned(i%9); };
+    auto pos = [](int lane, int i) { return (lane ? 200000u : 65536u) + unsigned(i)*3; };
+    auto tokens = [&](int lane, int i) {
+        return std::vector<int32_t>(lane ? 12-width(i) : width(i), 1000*lane+i);
+    };
+    auto check = [&](int lane, int i, DualPairStep step) {
+        assert(e.lane == lane && e.calls == i+1 && step.gpu_ms == 1.25);
+        assert(step.role == (lane ? DualPairStep::First : DualPairStep::Second));
+        assert(step.row_base == (lane ? width(i) : 0));
+        assert(e.pos[lane] == pos(lane,i) && e.split == width(i));
+        auto rows = tokens(lane,i);
+        assert(e.packed.size() == 12 && std::equal(rows.begin(),rows.end(),
+                                                  e.packed.begin()+step.row_base));
+    };
+    std::thread guest;
+    {
+        Guard a(gate, true, true, false, {}, true, 7);
+        a.ticket.decoding = true;
+        guest = std::thread([&] {
+            Guard b(gate, true, true, false, {}, true, 7);
+            assert(b.acquired && b.ticket.paired && e.lane == 1);
+            int32_t ids[] = {1,2};
+            // No dispatch when disabled or before the new stream finishes prefill.
+            assert(!coord.begin(e, b, ids, 2, 0).valid());
+            b.ticket.decoding = true;
+            e.cfg.dual_decode = false;
+            assert(!coord.begin(e, b, ids, 2, 0).valid());
+            e.cfg.dual_decode = true;
+            for (int i=0; i<rounds; ++i) {
+                auto v = tokens(1,i);
+                check(1,i,coord.begin(e,b,v.data(),v.size(),pos(1,i)));
+                assert(!coord.waiting());
+                coord.finish_turn(e,b);
+            }
+            b.result = Gate::Result::Done;
+        });
+        queued(gate,1);
+        assert(!gate.yield_if_due(a.ticket,[]{ return false; })); // no spare memory
+        assert(gate.yield_if_due(a.ticket,[&]{return e.exchange_prefill_sequence();}));
+        for (int i=0; i<rounds; ++i) {
+            assert(coord.waiting() && e.lane == 0 && a.ticket.paired);
+            auto v = tokens(0,i);
+            check(0,i,coord.begin(e,a,v.data(),v.size(),pos(0,i)));
+            coord.finish_turn(e,a);
+        }
+        assert(!a.ticket.paired && e.lane == 0 && !coord.waiting());
+        a.result = Gate::Result::Done;
+    }
+    guest.join();
+    assert(coord.paired_count() == rounds && !coord.declined_count());
+    auto st = gate.status();
+    assert(st.finished == 2 && !st.queued && !st.paused && !st.active);
+    assert(st.handoffs == 1+2*rounds && e.exchanges == 2+2*rounds);
 }
 
-static void test_width_decline_handshake() {
-    ds41::RequestGate gate(std::chrono::seconds(2), std::chrono::seconds(1),
-                           std::chrono::seconds(1), 15, 5);
+enum class Path { Wide, Skip, Refuse, CancelBefore, CancelAfter, Error, GuestCancel };
+
+static void test_recovery(Path path) {
+    Gate gate;
+    FakeEngine e;
     DualPairCoordinator coord;
-    FakeEngine engine;
-    DualPairStep first, second;
-    int32_t a[8] = {1,2,3,4,5,6,7,8};
-    int32_t b[5] = {9,10,11,12,13};
-    std::thread ta([&] {
-        ds41::GateGuard g(gate, true, true, false, {}, true, 13);
-        assert(g.acquired);
-        first = coord.begin(engine, g, a, 8, 10, 13);
-        assert(!first.valid());
+    int32_t ids[12] = {1,2,3,4,5,6,7,8,9,10,11,12};
+    std::thread guest;
+    {
+        Guard a(gate, true, true, false, {}, true, 11);
+        a.ticket.decoding = true;
+        guest = std::thread([&] {
+            Guard b(gate, true, true, false, {}, true, 11);
+            assert(b.acquired && b.ticket.paired && e.lane == 1);
+            b.ticket.decoding = true;
+            if (path == Path::GuestCancel) return;
+            auto step = coord.begin(e,b,ids,5,213);
+            assert(!coord.waiting() && e.lane == 1);
+            assert(step.valid() == (path == Path::CancelAfter || path == Path::Error));
+            if (step.valid()) assert(step.row_base == 3 && e.packed[3] == ids[0]);
+            b.result = Gate::Result::Done;
+        });
+        queued(gate,1);
+        assert(gate.yield_if_due(a.ticket,[&]{return e.exchange_prefill_sequence();}));
+        assert(e.lane == 0 && coord.waiting() == (path != Path::GuestCancel));
+        if (path != Path::CancelBefore) {
+            e.decline = path == Path::Refuse;
+            if (path != Path::Skip) {
+                auto step = coord.begin(e,a,ids,path == Path::Wide ? 8 : 3,132);
+                assert(step.valid() == (path == Path::CancelAfter || path == Path::Error));
+            }
+            if (path == Path::Error) a.result = Gate::Result::Error;
+            else if (path != Path::CancelAfter) {
+                // Includes no proposal (tree, copy, schema or single-token step).
+                coord.finish_turn(e,a);
+                assert(e.lane == 0 && !a.ticket.paired && !coord.waiting());
+                a.result = Gate::Result::Done;
+            }
+        } // Cancellation or error releases the gate without finish_turn().
+    }
+    guest.join();
+    auto st = gate.status();
+    assert(!coord.waiting() && st.admit == 2 && !st.active && !st.paused && !st.queued);
+    assert(st.cancelled == unsigned(path == Path::CancelBefore || path == Path::CancelAfter ||
+                                    path == Path::GuestCancel));
+    assert(st.errors == unsigned(path == Path::Error));
+    assert(coord.paired_count() == unsigned(path == Path::CancelAfter || path == Path::Error));
+    assert(coord.declined_count() == unsigned(path != Path::GuestCancel && !coord.paired_count()));
+    assert(e.calls == int(coord.paired_count()) + int(path == Path::Refuse));
+    Guard next(gate,true,true,false,{},true,11);
+    assert(next.acquired && !next.ticket.paired && !coord.waiting());
+}
+
+static void test_queue_order(bool priority) {
+    // The compatible peer cannot jump over an older or higher-priority ticket.
+    Gate gate(12s,120s,60s);
+    std::thread mismatch, match;
+    int order = 0;
+    {
+        Guard a(gate,true,true,false,{},true,7);
+        a.ticket.decoding = true;
+        auto client = [&](bool same) {
+            Guard g(gate,!same || !priority,true,false,{},true,same ? 7 : 9);
+            assert(g.acquired && !g.ticket.paired && ++order == (same ? 2 : 1));
+        };
+        if (priority) match = std::thread(client,true);
+        else mismatch = std::thread(client,false);
+        queued(gate,1);
+        if (priority) mismatch = std::thread(client,false);
+        else match = std::thread(client,true);
+        queued(gate,2);
+        assert(!gate.due(a.ticket) && !gate.pair_offer(a.ticket));
+    }
+    mismatch.join();
+    match.join();
+    assert(order == 2 && !gate.status().handoffs);
+}
+
+static void test_ordinary_slices(bool prefill) {
+    Gate gate(12s,120s,0ms);
+    FakeEngine e;
+    DualPairCoordinator coord;
+    Guard a(gate,true,true,false,{},true,7);
+    a.ticket.decoding = !prefill;
+    std::thread guest([&] {
+        Guard b(gate,true,true,false,{},true,prefill ? 7 : 8);
+        b.ticket.decoding = true;
+        int32_t ids[2]{};
+        assert(!coord.begin(e,b,ids,2,12).valid());
+        assert(!coord.waiting() && !coord.declined_count() && e.lane == 1);
     });
-    std::thread tb([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        ds41::GateGuard g(gate, true, true, false, {}, true, 13);
-        assert(g.acquired);
-        second = coord.begin(engine, g, b, 5, 20, 13);
-        assert(!second.valid());
-    });
-    ta.join();
-    tb.join();
-    assert(engine.paired_calls == 0);
+    queued(gate,1);
+    assert(gate.yield_if_due(a.ticket,[&]{return e.exchange_prefill_sequence();}));
+    guest.join();
+    assert(!e.calls && e.lane == 0 && !a.ticket.paired);
+}
+
+static void test_head_changes_during_allocation() {
+    Gate gate;
+    FakeEngine e;
+    std::thread background, urgent;
+    {
+        Guard owner(gate,true,true,false,{},true,7);
+        owner.ticket.decoding=true;
+        background=std::thread([&]{ Guard g(gate,false,true,false,{},true,7); });
+        queued(gate,1);
+        assert(gate.due(owner.ticket));
+        assert(!gate.yield_if_due(owner.ticket,[&] {
+            if (!e.exchanges) {
+                urgent=std::thread([&]{ Guard g(gate,true,true,false,{},true,9); });
+                queued(gate,2);
+            }
+            return e.exchange_prefill_sequence();
+        }));
+        assert(e.exchanges==2 && e.lane==0 && gate.status().queued==2);
+    }
+    urgent.join();
+    background.join();
+}
+
+static void test_backlog() {
+    // Force ordinary yields alongside pairing, then replace residents as
+    // requests finish or disconnect. A third request must never consume a
+    // parked proposal, even when the profile and position happen to match.
+    Gate gate(12s,120s,0ms);
+    FakeEngine e;
+    DualPairCoordinator coord;
+    int resident[2]={-1,-1}, started=0;
+    auto run = [&](Guard& g, int id) {
+        assert(g.acquired && started++ == id && resident[e.lane] == -1);
+        resident[e.lane]=id;
+        g.ticket.decoding=true;
+        for (int i=0; i<30+id; ++i) {
+            if (!coord.waiting())
+                gate.yield_if_due(g.ticket,[&]{return e.exchange_prefill_sequence();});
+            assert(resident[e.lane]==id);
+            if ((id+i)%7) {
+                std::vector<int32_t> ids(2+(id+i)%7,100*id+i);
+                auto step=coord.begin(e,g,ids.data(),ids.size(),300+i);
+                assert(resident[e.lane]==id);
+                if (step.valid()) {
+                    assert(e.pos[e.lane]==unsigned(300+i));
+                    assert(step.row_base+ids.size()<=e.packed.size());
+                    assert(std::equal(ids.begin(),ids.end(),e.packed.begin()+step.row_base));
+                }
+            }
+            if (id%3==2 && i==8) break;
+            if (i==29+id) {
+                g.result=Gate::Result::Done;
+                break;
+            }
+            coord.finish_turn(e,g);
+        }
+        assert(resident[e.lane]==id);
+        resident[e.lane]=-1;
+    };
+    std::vector<std::thread> clients;
+    {
+        Guard first(gate,true,true,false,{},true,0);
+        for (int id=1; id<12; ++id) {
+            clients.emplace_back([&,id] {
+                Guard g(gate,true,true,false,{},true,id/4);
+                run(g,id);
+            });
+            queued(gate,id);
+        }
+        run(first,0);
+    }
+    for (auto& c:clients) c.join();
+    auto st=gate.status();
+    assert(st.finished==8 && st.cancelled==4 && st.admit==2 && !st.errors);
+    assert(coord.paired_count() && coord.declined_count() && !coord.waiting());
+    assert(resident[0]==-1 && resident[1]==-1);
 }
 
 int main() {
-    test_pair_handoff();
-    test_decline_handshake();
-    test_incompatible_request_stays_serial();
-    test_width_decline_handshake();
-    return 0;
+    alarm(20); // A broken handoff must fail the test instead of hanging CI.
+    test_no_wait();
+    test_repeated_pairs();
+    for (auto path : {Path::Wide,Path::Skip,Path::Refuse,Path::CancelBefore,
+                      Path::CancelAfter,Path::Error,Path::GuestCancel})
+        test_recovery(path);
+    for (bool flag : {false,true}) {
+        test_queue_order(flag);
+        test_ordinary_slices(flag);
+    }
+    test_backlog();
+    test_head_changes_during_allocation();
+    std::puts("dual scheduler passed");
 }

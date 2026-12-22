@@ -18,6 +18,13 @@ test-dual-scheduler:
 	mkdir -p build
 	$(CXX) -isysroot "$(DS41_SDK_PATH)" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined tests/dual_scheduler.cpp -Isrc -o build/dual-scheduler-test
 	./build/dual-scheduler-test
+.PHONY: test-dual-generation
+test-dual-generation:
+	mkdir -p build
+	sed -n '/^        std::vector<StoredResponseState> resp_store;/,/^        while (g_kv_stop.load()/p' src/server.mm | sed '$$d' > build/client-handler.inc
+	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc -Ibuild src/engine.mm src/tokenizer_split.mm tests/two_stream/generation.mm $(LDFLAGS) -o build/dual-generation-test
+	./build/dual-generation-test
+
 test-metal:
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc tests/compile_metal.mm $(LDFLAGS) -o build/compile-metal

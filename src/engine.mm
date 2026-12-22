@@ -8414,8 +8414,14 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
             spare.kv.size()!=kv_caches.size() || !spare.hidden || !spare.mtp_x ||
             !b_main_hidden || !b_mtp_main_x || start_pos>=cfg.max_seq_len ||
             other_start>=cfg.max_seq_len || split>cfg.max_seq_len-start_pos ||
-            M-split>cfg.max_seq_len-other_start || !second_topk || !second_rows)
+            M-split>cfg.max_seq_len-other_start || !second_topk || !second_rows ||
+            !token_ids || radius113!=0.f)
             return -1;
+        // A gap cannot be recovered by ordinary forward(), which would
+        // fill missing history with padding. Reject before changing either lane.
+        if (live_tokens.size()<start_pos || spare.live.size()<other_start ||
+            engram.seq_cache.size()<start_pos || spare.seq.size()<other_start)
+            return -2;
         auto t0 = std::chrono::steady_clock::now();
         const bool return_all_logits=true, seed_mtp_kv=false, greedy_only=false;
         constexpr int ced_mode=0;
@@ -8437,7 +8443,6 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
             // step is authoritative at its committed position, so discard
             // that tail before appending this step's rows.
             if (live.size() > pos) live.resize(pos);
-            if (live.size()!=pos) std::abort();
             live.insert(live.end(),token_ids+a,token_ids+a+w);
             if (lane) engram.seq_cache.swap(spare.seq);
             engram.update_tokens(token_ids+a,w,pos);
@@ -8461,6 +8466,10 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
 
         id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (!enc) {
+            mtl.ordered=false;
+            return -2;
+        }
 
         id<MTLBuffer> cur_h = b_h, nxt_h = b_h_tmp;
         id<MTLBuffer> cur_pre = b_pre, nxt_pre = b_pre_next;
@@ -9259,8 +9268,11 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
         }
 
         [enc endEncoding];
-        if(!mtp_main_x_ready || !spare.hidden || !spare.mtp_x) std::abort();
         auto blit=[cb blitCommandEncoder];
+        if (!mtp_main_x_ready || !blit) {
+            mtl.ordered=false;
+            return -2;
+        }
         [blit copyFromBuffer:b_main_hidden sourceOffset:split*15360u*2u
                     toBuffer:spare.hidden destinationOffset:0 size:(M-split)*15360u*2u];
         [blit copyFromBuffer:b_mtp_main_x sourceOffset:split*5120u*2u
@@ -9271,19 +9283,12 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
         [cb waitUntilCompleted];
         if (eng_grp) dispatch_group_wait(eng_grp, DISPATCH_TIME_FOREVER);
         probe_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime)*1e3;
-        if (cb.status!=MTLCommandBufferStatusCompleted) std::abort();
-        if(short113 && cb.status!=MTLCommandBufferStatusCompleted){
-            std::fprintf(stderr,"Metal interval search failed. %s\n",cb.error.localizedDescription.UTF8String);
-            failed113=true;
-            short113=0;
+        const auto* ids=static_cast<const int32_t*>(b_argmax.contents);
+        if (cb.status!=MTLCommandBufferStatusCompleted ||
+            std::any_of(ids,ids+M,[](int32_t id){ return uint32_t(id)>=129280u; })) {
+            std::fprintf(stderr,"[dual] Metal verification failed, discarding both sequences\n");
             mtl.ordered=false;
-            return -1;
-        }
-        if(scoresIndexed && short113){
-            auto list=static_cast<ScoreIndex*>(scoreIndex.contents);
-            auto out=static_cast<int32_t*>(b_argmax.contents);
-            auto logits=static_cast<const float*>(b_logits.contents);
-            for(uint32_t r=0;r<short113;r++)out[r]=list[r].prepare(logits+size_t(r)*129280u);
+            return -2;
         }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         mtl.ordered=false;

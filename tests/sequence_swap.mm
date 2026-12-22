@@ -100,6 +100,33 @@ int main() {
             assert((e.kv_caches[8].comp_kv==original)==(i%2==0));
             pass(i%2 ? 133 : 65, false);
         }
-        std::puts("Two Metal sequences verified including residuals, normalization, rotated Engram input, KV, MTP and history");
+        // Invalid second-lane history must be detected before the active
+        // lane truncates a previous draft or changes its n-gram history.
+        e.has_mtp=true;
+        e.second_topk=priv(256);
+        e.second_rows=priv(256);
+        assert(e.second_topk && e.second_rows);
+        const auto a=e.live_tokens, b=e.spare.live;
+        const auto seq=e.engram.seq_cache, peer=e.spare.seq;
+        const int32_t pair[]={1,2,3,4};
+        assert(e.paired(pair,4,1000,2,1028,nullptr)==-2);
+        assert(e.paired(pair,4,1028,2,1000,nullptr)==-2);
+        e.spare.seq.resize(999);
+        assert(e.paired(pair,4,1000,2,1000,nullptr)==-2);
+        e.spare.seq=peer;
+        e.radius113=2.45f;
+        assert(e.paired(pair,4,1000,2,1000,nullptr)==-1);
+        assert(a==e.live_tokens && b==e.spare.live);
+        assert(seq==e.engram.seq_cache && peer==e.spare.seq);
+        // Exercise the real paired error path after both input rows have
+        // been appended. No layers, weights or GPU dispatches are needed.
+        e.cfg.num_layers=0;
+        e.radius113=0;
+        e.b_tok_ids=shared(sizeof(pair));
+        e.mtl.queue=nil;
+        assert(e.paired(pair,4,1000,2,1000,nullptr)==-2);
+        assert(!e.mtl.ordered && e.live_tokens.size()==1002 && e.spare.live.size()==1002);
+        assert(e.live_tokens.back()==2 && e.spare.live.back()==4);
+        std::puts("Two Metal sequences verified including residuals, normalization, rotated Engram input, KV, MTP, history and paired preflight");
     }
 }

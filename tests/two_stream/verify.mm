@@ -65,7 +65,7 @@ static void run(DS41Engine& e, const std::array<std::vector<Token>,2>& sequences
             Token both[12];
             std::copy_n(a,w[0],both);
             std::copy_n(b,w[1],both+w[0]);
-            e.paired(both,w[0]+w[1],start[0],w[0],start[1],&ms);
+            if (e.paired(both,w[0]+w[1],start[0],w[0],start[1],&ms) < 0) std::abort();
             result=rows(e,w[0]+w[1]);
             observe(w[0]+w[1]);
             job.gpu[paired]=e.probe_gpu_ms;

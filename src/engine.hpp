@@ -4,11 +4,13 @@
 #include "vision.hpp"
 #include "safetensors.hpp"
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 #include <unordered_map>
 #include <memory>
 #include <mutex>
+#include <sys/stat.h>
 #include "sampling.hpp"
 
 namespace ds41 {
@@ -407,6 +409,10 @@ struct EngineConfig {
     uint64_t kv_cold_bytes = 0;          // 0 = no cap
     uint32_t kv_cold_after_s = 4u * 60u * 60u;
     uint64_t kv_cold_direct_bytes = 64ULL << 20;   // entries at least this large are written to the cold tier at once
+    bool yield_prefill = true;
+    // Allocate the verified two-stream target workspace. The HTTP scheduler
+    // remains serial unless its request-level rendezvous is enabled.
+    bool dual_decode = false;
     uint32_t max_chunk = 8192;
     std::vector<int32_t> shortlist_ids;
 };
@@ -475,6 +481,31 @@ struct DS41Engine {
     std::vector<LayerWeights> layers;
     std::vector<LayerKVCache> kv_caches;
 
+    // Optional second sequence. A long text prefill can also yield just
+    // before layer 8, which supplies a new compressed KV and sparse index.
+    struct SpareSequence {
+        std::vector<LayerKVCache> kv, mtp;
+        std::vector<int32_t> live, seq;
+        id<MTLBuffer> hidden = nil, mtp_x = nil, active_map = nil;
+        id<MTLBuffer> residual = nil, mixing = nil, norm = nil, inverse = nil, engram14 = nil;
+        bool encoder_disabled = false;
+        uint32_t active_count = 0, discarded = 0;
+        int32_t wrong = -1;
+        bool projected = false;
+        uint32_t disk_tokens = 0;
+        bool disabled = false;
+    } spare;
+    bool reserve_encoder_checkpoint();
+    bool exchange_prefill_sequence();
+
+    // Exact two-stream target verification primitive. Each lane keeps its own
+    // KV, engram and MTP state. The caller must coordinate sampling and commit
+    // state and must provide both sequence buffers.
+    id<MTLBuffer> second_topk = nil, second_rows = nil;
+    double probe_gpu_ms = 0;
+    int32_t paired(const int32_t* token_ids, uint32_t M, uint32_t start_pos,
+                   uint32_t split, uint32_t other_start, double* gpu_ms_out);
+
     // Reusable scratchpads (zero runtime allocations!)
     id<MTLBuffer> b_tok_ids = nil;
     id<MTLBuffer> b_h = nil, b_h_tmp = nil;
@@ -542,12 +573,17 @@ struct DS41Engine {
         bool has_mtp_kv = false;
         bool cold = false;
         std::string path;
+        dev_t device = 0;
+        ino_t inode = 0;
         uint64_t bytes = 0;
         uint64_t used = 0;   // seconds since the epoch of the last store, load or lookup
         uint8_t moving = 0;  // 0 idle, 1 to warm, 2 to cold, 3 being deleted (set while a plan is carried out)
         bool pinned = false;
     };
     std::vector<KvDiskEntry> kv_disk_index;
+    // Protected by kv_disk_mu. Coalesce spills before GPU staging or SSD I/O.
+    std::unordered_map<std::string, std::vector<int32_t>> kv_disk_pending;
+    std::condition_variable kv_disk_pending_cv;
     std::string kv_fingerprint;
     bool kv_disk_on = false;
     uint32_t kv_disk_last = 0;   // tokens restored from disk by the most recent prefix lookup
@@ -555,22 +591,24 @@ struct DS41Engine {
     std::mutex kv_disk_mu;
     std::mutex kv_disk_write_mu;
     std::atomic<int> kv_disk_inflight{0};
-    bool kv_disk_hit_cold = false;
-    std::string kv_disk_last_path;
-    bool kv_disk_load_bad = false;   // the last load failed because of the file, not for lack of memory
+    struct KvReadFailure {
+        enum Code { None, Missing, Invalid, Foreign, Replaced } code = None;
+        struct stat file {};
+    };
     void kv_disk_init();
     void kv_disk_scan_dir(const std::string& dir, bool cold);
-    bool kv_disk_serialize(const KVSnapshot& snap, std::vector<uint8_t>& out) const;
+    id<MTLBuffer> kv_disk_serialize(const KVSnapshot& snap) const;
     bool kv_disk_store(KVSnapshot& snap, bool wait);
-    bool kv_disk_load(size_t idx, KVSnapshot& snap);
-    int kv_disk_find(const std::vector<int32_t>& prompt_ids, uint32_t min_len);
+    bool kv_disk_load(const KvDiskEntry& match, KVSnapshot& snap, KvReadFailure& failure);
+    bool kv_disk_find(const std::vector<int32_t>& prompt_ids, uint32_t min_len,
+                      uint32_t max_len, bool need_mtp, KvDiskEntry& match);
     void kv_disk_enforce();
     void kv_disk_spill(KVSnapshot& snap);
     void kv_disk_flush_all(double budget_s);
     void kv_disk_wait_idle(double budget_s);
     void kv_disk_drain(double budget_s);
     void kv_disk_promote_async(const std::string& path);
-    void kv_disk_drop(const std::string& path, const char* why);
+    void kv_disk_drop(const KvDiskEntry& match, const KvReadFailure& failure);
 
     // Forward M tokens starting at start_pos.
     // If return_all_logits is true (M<=12), computes logits+argmax for all M tokens in b_logits/b_argmax.
@@ -584,7 +622,8 @@ struct DS41Engine {
                     double* gpu_ms_out = nullptr, bool greedy_only = false, int ced_mode = -1,
                     const std::vector<EncodedImageSpan>* image_spans = nullptr,
                     uint32_t prefetch_start = 0, uint32_t prefetch_M = 0,
-                    uint32_t trunk_len = 0, uint32_t leaf_depth = 1);
+                    uint32_t trunk_len = 0, uint32_t leaf_depth = 1,
+                    const std::function<bool()>& encoder_checkpoint = {});
 
     // Run 3-layer DSpark MTP draft from last accepted token + main_hidden slot -> outputs B_draft token IDs (+ optional top-2 alt0/alt1 for V15 tree speculation).
     void flush_mtp(uint32_t count, uint32_t start);

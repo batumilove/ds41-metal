@@ -1,9 +1,9 @@
-# Provenance of the `production` branch
+# Provenance of the engine fork
 
-This branch is the complete source tree of release `candidate375d`, the engine
-deployed on the Mac Studio (mac-horse) on 2026-12-19. It contains every
-modification this project made on top of upstream `Sequester-AG/ds41-metal`
-commit `fd0fd9b8`, not only the KV disk tiers:
+Commit `d54dd7f0610149bfde8c627834baa79a74f5ba14` is the source of
+`candidate375d`, deployed on mac-horse on December 20, 2026. The deployed
+tree includes the following work on top of `Sequester-AG/ds41-metal`
+commit `fd0fd9b8`.
 
 - loading the checkpoint at its original precision (FP8, MXFP4, BF16) with
   scale checks at load time, and the tokenizers this weights layout needs;
@@ -25,12 +25,13 @@ commit `fd0fd9b8`, not only the KV disk tiers:
 
 ## Reproducible build
 
-With Apple clang from the command line tools and the macOS SDK, `make` in this
-tree produces a binary with SHA-256
+With Apple clang from the command line tools and the macOS SDK, `make` at
+`d54dd7f` produced a binary with SHA-256
 
     c636c01b61a30e64758bf1fc5f94796a59e88c326f651997530ee6602f1a9599
 
-which is byte-identical to `build/ds41-server` of the deployed release.
+The deployed `build/ds41-server` has the same digest. Later builds have
+their own manifests and test results.
 
 ## Start flags used in production
 
@@ -45,21 +46,28 @@ rather than writing to the internal disk.
 
 ## Test evidence
 
-`docs/kv-cache-tiers-tests.txt` is the scenario suite run against this exact
-binary on 2026-12-20: 44 of 44 checks passed, covering hot, warm and cold hits,
+[The cache report](docs/kv-cache-tiers-tests.txt) covers this exact
+binary on December 20, 2026. All 44 checks passed, covering hot, warm and cold hits,
 spill on eviction, restart, promotion, migration, both caps, damaged and foreign
 files, hard kill, images, interleaved sessions, background writes, tiers off by
 default, an unusable warm directory, caps that hold at rest, cooling instead of
 deletion, persisted pinning, removal of invalid files and temporary leftovers, a
 build-change fingerprint, and a file damaged while running.
 
-## Branches
+## Development after candidate375d
 
-- `main`: upstream, unchanged.
-- `kv-cache-tiers`: upstream plus only the KV disk tiers; it builds, but the
-  unmodified upstream loader does not accept this project's converted weights,
-  so its binary cannot run where this tree runs.
-- `production`: this branch.
+The fork uses `main` for the complete engine. The local `origin` remote
+tracks upstream and `fork` tracks this fork. The older `kv-cache-tiers`
+branch has only the disk-tier patch. Its upstream loader cannot read this
+deployment's converted weights.
+
+Later work includes request admission and time sharing, stronger snapshot
+identity checks, coalescing of duplicate queued writes, and dispatch
+specialization for small expert groups. Synthetic diagnostics compare
+full logits and hidden values in isolation. See the
+[verifier guide](tests/VERIFIERS.md) for their limits. These changes do
+not modify the downloaded weights. A deployment requires its own
+qualification and a separate release decision.
 
 License: MIT, as upstream. The original checkpoint is not part of this
 repository.

@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "request_gate.hpp"
 #include "tokenizer.hpp"
 #include <arpa/inet.h>
 #include <atomic>
@@ -796,6 +797,10 @@ struct GenStats {
     int copy_cycles = 0;
     int copy_accepted = 0;
     int m1_steps = 0;
+    double pause_s = 0.0;
+    unsigned encoder_yields = 0;
+    double decode_pause_s = 0.0;
+    double first_sample_s = 0.0;
     double prefill_s = 0.0;
     double decode_s = 0.0;
     std::string reasoning;
@@ -815,6 +820,8 @@ static void mark_generation_error(GenStats& st, const char* code) {
 static std::string model_output_error_json(const GenStats& st) {
     if(st.error_code=="output_projection_failed")
         return R"({"type":"server_error","code":"output_projection_failed","message":"The model output could not be computed."})";
+    if(st.error_code=="encoder_checkpoint_failed")
+        return R"({"type":"server_error","code":"encoder_checkpoint_failed","message":"The inference encoder checkpoint failed."})";
     const char* message = st.error_code == "generation_loop" ? "The inference model produced a repetition loop." :
                           st.error_code == "invalid_utf8" ? "The inference model produced invalid text encoding." :
                           "The inference model produced an invalid tool call.";
@@ -1166,7 +1173,8 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                              const std::vector<std::string>& stop_seqs,
                              std::function<void(const std::string&, bool)> on_piece,
                              const std::vector<ds41::EncodedImageSpan>* image_spans = nullptr,
-                             std::function<bool()> cancelled = nullptr, const ChatReq* req = nullptr) {
+                             std::function<bool()> cancelled = nullptr, const ChatReq* req = nullptr,
+                             ds41::GateGuard* owner = nullptr) {
     GenStats st;
     st.prompt_tokens = (int)prompt_ids.size();
     auto stopped = [&]() {
@@ -1188,20 +1196,24 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
 
     if (req && req->seed != UINT64_MAX) rng = 0x9E3779B97F4A7C15ULL ^ req->seed;
     const auto opts = req ? req->profile : DraftSettings{};
-    eng.mtl.mma_from=opts.mma;
-    eng.mtl.optimized_experts=opts.experts;
-    eng.mtl.dense=opts.dense;
-    eng.use_markov_table=opts.mkcache;
-    eng.mtl.shmma=opts.shmma;
-    eng.mtl.qkv=opts.qkv;
-    eng.mtl.fast_rms=opts.fast_rms;
-    eng.mtl.quick_sample=opts.quick_sample;
-    eng.mtl.multi=opts.multi;
-    eng.mtl.stable=opts.stable;
-    eng.mtl.fastgate=opts.fastgate;
-    eng.use_head12=opts.head12;
+    auto configure = [&] {
+        eng.mtl.mma_from=opts.mma;
+        eng.mtl.optimized_experts=opts.experts;
+        eng.mtl.dense=opts.dense;
+        eng.use_markov_table=opts.mkcache;
+        eng.mtl.shmma=opts.shmma;
+        eng.mtl.qkv=opts.qkv;
+        eng.mtl.fast_rms=opts.fast_rms;
+        eng.mtl.quick_sample=opts.quick_sample;
+        eng.mtl.multi=opts.multi;
+        eng.mtl.stable=opts.stable;
+        eng.mtl.fastgate=opts.fastgate;
+        eng.use_head12=opts.head12;
+        eng.draft_top3=opts.top3 || opts.branch || opts.mix!=0 || opts.phrase || opts.policy;
+    };
+    configure();
     eng.active_count=0;
-    eng.draft_top3=opts.top3 || opts.branch || opts.mix!=0 || opts.phrase || opts.policy;
+    eng.kv_disk_last=0;
     use_mtp = use_mtp && opts.mtp;
     use_prefix_cache = use_prefix_cache && opts.cache;
     ToolDraft tool_draft(tok, req, use_mtp && opts.schema);
@@ -1385,6 +1397,30 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     if (main_end > pos + eng.cfg.max_chunk) {
         eng.prepare_prompt_engram(prompt_ids.data() + pos, main_end - pos, pos);
     }
+    // Preserve the original chunk and verification plans. Inside large
+    // text prefills there is one extra safe turn before the next KV source.
+    // Image spans own their completed embeddings for the request lifetime.
+    // The shared image mask is regenerated on each chunk. Never interrupt
+    // the vision encoder, a verification tree, rollback, sampler or snapshot.
+    auto offer_turn = [&]() {
+        if (owner && eng.cfg.yield_prefill &&
+            owner->gate.yield_if_due(owner->ticket, [&]{ return eng.exchange_prefill_sequence(); })) {
+            configure();
+            st.pause_s = owner->ticket.paused_s;
+            return true;
+        }
+        return false;
+    };
+    std::function<bool()> encoder_checkpoint;
+    if (owner && !has_images && eng.cfg.yield_prefill) {
+        encoder_checkpoint = [&]() {
+            if (!owner->gate.due(owner->ticket) || !eng.reserve_encoder_checkpoint())
+                return false;
+            if (!offer_turn()) return false;
+            ++st.encoder_yields;
+            return true;
+        };
+    }
     for (size_t si = 0; si < segs.size(); ++si) {
         if (stopped()) return st;
         const auto& seg = segs[si];
@@ -1404,6 +1440,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
             si+1 < segs.size() && segs[si+1].end_pos-seg_end >= 128u;
         while (pos < seg_end) {
             if (stopped()) return st;
+            if (offer_turn() && stopped()) return st;
             uint32_t rem = seg_end - pos;
             uint32_t chunk = std::min<uint32_t>(rem, eng.cfg.max_chunk);
             // Avoid padding short text prefills to large grouped matrix tiles.
@@ -1432,7 +1469,12 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
             bool seed_mtp = !encoder_only && use_mtp && eng.has_mtp &&
                 (seg_ced ? is_last_in_seg : (pos + chunk + 128u >= seg_end));
             next_tok = eng.forward(prompt_ids.data() + pos, chunk, pos, false, seed_mtp, nullptr, false, ced_mode,
-                                   has_images ? image_spans : nullptr, next_start, next_chunk);
+                                   has_images ? image_spans : nullptr, next_start, next_chunk, 0, 1,
+                                   encoder_checkpoint);
+            if (next_tok<0) {
+                mark_generation_error(st,"encoder_checkpoint_failed");
+                return st;
+            }
             if (stopped()) return st;
             if (encoder_only) mtp_kv_valid=false;
             else if (seed_mtp) mtp_kv_valid = true;
@@ -1454,7 +1496,9 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
         pos = total_prompt;
     }
     if (!greedy) next_tok = eng.sample_logits(0, temperature, top_p, rng);
-    st.prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+    st.prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count() - st.pause_s;
+    const double prefill_pause_s = st.pause_s;
+    if (owner) st.first_sample_s = owner->ticket.active_seconds() + st.pause_s + owner->ticket.wait_s;
 
     // Streaming DSML <｜DSML｜ calls> / <｜DSML｜calls> / <｜DSML｜ function_calls> interceptor
     bool in_think = start_in_think;
@@ -1592,12 +1636,12 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     // snapshot. No cross-prompt lookup, no images, no disk or response cache.
     // Only update the snapshot on successful completion of the request.
     std::shared_ptr<ds41::TransitionHints> hints;
-    std::shared_ptr<ds41::TransitionHints>* commit_hints=nullptr;
+    std::shared_ptr<ds41::TransitionHints> original_hints;
     if(opts.hints && use_mtp && eff_prefix_cache && !has_images && total_prompt>8u) {
         for(auto& snap:eng.kv_snapshots) {
             if(snap.tokens.size()+1!=prompt_ids.size() || !snap.img_sigs.empty() ||
                !std::equal(snap.tokens.begin(),snap.tokens.end(),prompt_ids.begin()))continue;
-            commit_hints=&snap.transitions;
+            original_hints=snap.transitions;
             hints=snap.transitions?std::make_shared<ds41::TransitionHints>(*snap.transitions):
                   std::make_shared<ds41::TransitionHints>();
             hints->begin(prompt_ids.back());
@@ -1789,6 +1833,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     bool allow_tree = opts.sample_tree > 0 || (greedy && opts.sample_tree == 0);
     while (keep_going && st.completion_tokens < max_tokens && pos + 14 < eng.cfg.max_seq_len) {
         if (stopped()) return st;
+        if (offer_turn() && stopped()) return st;
         if (regime_reset_req) {
             // Soft-reset prose calibration when transitioning </think> -> answer/code!
             reset_cal(3.0f);
@@ -2473,8 +2518,16 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     if (!st.error_code.empty()) st.tool_calls.clear();
 
     if (stopped()) return st;
-    if(commit_hints && hints && !st.cancelled && st.error_code.empty() && !loop_broken){
-        *commit_hints=hints;
+    if(hints && !st.cancelled && st.error_code.empty() && !loop_broken){
+        // Another turn can move/evict a snapshot or update its predictor
+        // during a yield. Never retain a pointer into the LRU across a turn.
+        for(auto& snap:eng.kv_snapshots) {
+            if(snap.transitions==original_hints && snap.tokens.size()+1==prompt_ids.size() &&
+               snap.img_sigs.empty() && std::equal(snap.tokens.begin(),snap.tokens.end(),prompt_ids.begin())) {
+                snap.transitions=hints;
+                break;
+            }
+        }
     }
     // Save end-of-generation snapshot so next turn reuses BOTH prompt AND assistant response!
     // Never cache a degenerate repetition-loop tail into the KV pool.
@@ -2484,6 +2537,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     }
 
     st.decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
+    st.decode_pause_s = st.pause_s - prefill_pause_s; // public generation rate uses full wall time
     if (cnt_ver >= 10) {
         std::printf("[cal] avgM=%.2f lat=(%.1f+%.1f*(M-1),d=%.1f) | ",
                     double(sum_m_ver) / double(cnt_ver), lat_a, lat_b,
@@ -2974,6 +3028,8 @@ int main(int argc, char** argv) {
                             "  --kv-cold-after-s <N>  Idle seconds before a warm entry moves to cold (default: 14400)\n"
                             "  --num-layers <N>       Override layer count (default: 40)\n"
                             "  --no-mtp               Disable DSpark MTP speculative decoding\n"
+                            "  --dual-decode          Allocate the verified two-stream target primitive (scheduler remains serial)\n"
+                            "  --no-prefill-yield      Disable time sharing of text prefill and decode\n"
                             "  --no-ced               Disable CED prefill skip\n"
                             "  --bench                Run built-in benchmark mode\n");
                 return 0;
@@ -2999,6 +3055,8 @@ int main(int argc, char** argv) {
             else if (a == "--kv-cold-direct-mb" && i + 1 < argc) cfg.kv_cold_direct_bytes = uint64_t(std::max(0, std::atoi(argv[++i]))) << 20;
             else if (a == "--kv-cold-after-s" && i + 1 < argc) cfg.kv_cold_after_s = uint32_t(std::max(0, std::atoi(argv[++i])));
             else if (a == "--no-mtp") { use_mtp = false; cfg.load_mtp = false; }
+            else if (a == "--dual-decode") cfg.dual_decode = true;
+            else if (a == "--no-prefill-yield") cfg.yield_prefill = false;
             else if (a == "--no-ced") cfg.ced_prefill = false;
             else if (a == "--model-alias" && i + 1 < argc) model_aliases.push_back(argv[++i]);
             else if (a == "--bench") bench_mode = true;
@@ -3139,60 +3197,14 @@ int main(int argc, char** argv) {
         kv_sa.sa_flags = 0;
         ::sigaction(SIGTERM, &kv_sa, nullptr);
         ::sigaction(SIGINT, &kv_sa, nullptr);
-        std::printf("ds41-metal server ready on http://%s:%d (layers=%d, mtp=%d, ced=%d, max_seq=%u, auth=%d)\n",
+        std::printf("ds41-metal server ready on http://%s:%d (layers=%d, mtp=%d, ced=%d, max_seq=%u, auth=%d, dual_primitive=%d, dual_scheduler=serial)\n",
                     host.c_str(), port, cfg.num_layers, int(eng.has_mtp && use_mtp), int(cfg.ced_prefill),
-                    cfg.max_seq_len, int(!api_key.empty()));
+                    cfg.max_seq_len, int(!api_key.empty()), int(cfg.dual_decode && eng.second_topk && eng.second_rows));
         std::fflush(stdout);
 
         std::signal(SIGPIPE, SIG_IGN);
 
-        // Two-level GPU priority gate: interactive streaming chat turns (high) always preempt queued
-        // background utility/vision calls (low), while keepalive uses non-blocking try_lock.
-        struct PriorityGate {
-            std::mutex mu;
-            std::condition_variable cv;
-            bool busy = false;
-            int high_waiters = 0;
-
-            bool lock(bool high, const std::function<bool()>& cancelled = nullptr) {
-                std::unique_lock<std::mutex> lk(mu);
-                if (high) ++high_waiters;
-                auto waiting = [&]() { return busy || (!high && high_waiters > 0); };
-                while (waiting()) {
-                    if (cancelled && cancelled()) {
-                        if (high) --high_waiters;
-                        cv.notify_all();
-                        return false;
-                    }
-                    cv.wait_for(lk, std::chrono::milliseconds(50));
-                }
-                if (high) --high_waiters;
-                if (cancelled && cancelled()) { cv.notify_all(); return false; }
-                busy = true;
-                return true;
-            }
-            bool try_lock() {
-                std::lock_guard<std::mutex> lk(mu);
-                if (busy || high_waiters > 0) return false;
-                busy = true;
-                return true;
-            }
-            void unlock() {
-                {
-                    std::lock_guard<std::mutex> lk(mu);
-                    busy = false;
-                }
-                cv.notify_all();
-            }
-        } infer_gate;
-
-        struct GateGuard {
-            PriorityGate& g;
-            bool acquired;
-            GateGuard(PriorityGate& gate, bool high, const std::function<bool()>& cancelled = nullptr)
-                : g(gate), acquired(g.lock(high, cancelled)) {}
-            ~GateGuard() { if (acquired) g.unlock(); }
-        };
+        ds41::RequestGate infer_gate;
 
         // Keep the 296 GB MTLResidencySet hot in AGX GPU page tables across idle gaps (>10s idle otherwise incurs a ~3.2s re-wire stall).
         std::thread([&]() {
@@ -3304,6 +3316,23 @@ int main(int argc, char** argv) {
                     return;
                 }
 
+                if (hdr_block.rfind("GET /v1/capacity ", 0) == 0) {
+                    const std::string json = infer_gate.status().json();
+                    client.send("HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
+                                "Content-Type: application/json\r\nContent-Length: " +
+                                std::to_string(json.size()) + "\r\n\r\n" + json);
+                    ::close(cfd);
+                    return;
+                }
+                auto acquired = [&](ds41::GateGuard& guard) {
+                    if (guard.ticket.refused) {
+                        const std::string msg = R"({"error":{"type":"rate_limit_error","code":"fleet_busy","message":"Server busy, retry later."}})";
+                        client.send("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nRetry-After: 5\r\n"
+                                    "Content-Type: application/json\r\nContent-Length: " +
+                                    std::to_string(msg.size()) + "\r\n\r\n" + msg);
+                    }
+                    return guard.acquired && !client.cancelled();
+                };
                 if (hdr_block.rfind("GET /v1/models", 0) == 0) {
                     std::string j = build_models_json();
                     std::string resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(j.size()) + "\r\n\r\n" + j;
@@ -3313,7 +3342,6 @@ int main(int argc, char** argv) {
                 }
 
                 if (hdr_block.rfind("POST /v1/chat/completions", 0) == 0) {
-                    auto t_req0 = std::chrono::steady_clock::now();
                     ChatReq creq = parse_chat_req(body);
                     std::string model_esc = json_escape(creq.model);
                     std::string req_id = "chatcmpl-" + std::to_string(chat_seq.fetch_add(1, std::memory_order_relaxed));
@@ -3329,23 +3357,25 @@ int main(int argc, char** argv) {
                             std::fflush(stdout);
                         }
                     }
-                    auto t_wait0 = std::chrono::steady_clock::now();
-                    // Tiny readiness probes (max_tokens <= 4) share high priority with interactive streams.
                     client.cancel_on_eof = creq.stream;
                     auto cancelled = [&]() { return client.cancelled(); };
-                    GateGuard lk(infer_gate, creq.stream || creq.max_tokens <= 4, cancelled);
-                    if (!lk.acquired || cancelled()) { ::close(cfd); return; }
-                    double wait_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wait0).count();
+                    // A small delta can extend a long cached conversation.
+                    // Bound engine use by time slices, not serialized body size.
+                    ds41::GateGuard lk(infer_gate, creq.stream || creq.max_tokens <= 4,
+                                       ds41::local_chat_inputs(creq.image_urls),
+                                       ds41::fleet_admission(hdr_block), cancelled);
+                    if (!acquired(lk)) { ::close(cfd); return; }
+                    const double wait_s = lk.ticket.wait_s;
                     auto t_tok0 = std::chrono::steady_clock::now();
                     auto raw_ids = tok.encode_chat_v41(
                         creq.messages, creq.tool_schemas_json, creq.thinking, creq.reasoning_effort, encode_json_args_to_dsml);
                     double tok_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_tok0).count();
-                    (void)t_req0;
                     std::vector<int32_t> prompt_ids;
                     std::vector<ds41::EncodedImageSpan> image_spans;
                     std::string img_err;
                     if (cancelled()) { ::close(cfd); return; }
                     if (!prepare_multimodal_prompt(eng, raw_ids, creq.image_urls, prompt_ids, image_spans, img_err)) {
+                        lk.result = ds41::RequestGate::Result::Error;
                         std::string ej = "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\"}}";
                         client.send( "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(ej.size()) + "\r\n\r\n" + ej);
                         ::close(cfd);
@@ -3359,12 +3389,13 @@ int main(int argc, char** argv) {
                                 std::string field = is_reasoning ? "reasoning_content" : "content";
                                 std::string ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"delta\":{\"" + field + "\":\"" + json_escape(piece) + "\"},\"finish_reason\":null}]}\n\n";
                                 client.send( ev);
-                            }, &image_spans, cancelled, &creq);
+                            }, &image_spans, cancelled, &creq, &lk);
                         if (st.cancelled || cancelled()) { ::close(cfd); return; }
                         if (!st.error_code.empty()) {
+                            lk.result = ds41::RequestGate::Result::Error;
                             client.send( chat_model_error_sse(st));
-                            std::printf("[req] api=chat stream=1 id=%s prompt=%d gen=%d error=%s\n",
-                                        req_id.c_str(), st.prompt_tokens, st.completion_tokens, st.error_code.c_str());
+                            std::printf("[req] api=chat stream=1 id=%s prompt=%d gen=%d error=%s utc_ms=%lld\n",
+                                        req_id.c_str(), st.prompt_tokens, st.completion_tokens, st.error_code.c_str(), (long long)ds41::RequestGate::epoch_ms());
                             std::fflush(stdout);
                             ::close(cfd);
                             return;
@@ -3388,18 +3419,22 @@ int main(int argc, char** argv) {
                         client.send( ubuf);
                         std::string tc_names;
                         for (size_t ti = 0; ti < st.tool_calls.size(); ++ti) { if (ti) tc_names += ","; tc_names += st.tool_calls[ti].name; }
-                        std::printf("[req] api=chat stream=1 id=%s prompt=%d cached=%d disk=%d imgs=%zu gen=%d finish=%s tools=%zu(%s) decl=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
+                        if (!client.write_failed) lk.result = ds41::RequestGate::Result::Done;
+                        std::printf("[req] api=chat stream=1 id=%s prompt=%d cached=%d disk=%d imgs=%zu gen=%d finish=%s tools=%zu(%s) decl=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d) utc_ms=%lld paused=%.6fs yields=%u slot=%.6fs decode_paused=%.6fs first_sample=%.6fs encoder_yields=%u\n",
                                     req_id.c_str(), st.prompt_tokens, st.cached_tokens, eng.kv_disk_last, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(), tc_names.c_str(), creq.tool_names.size(),
                                     wait_s, tok_s, st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
-                                    st.mtp_cycles, st.copy_cycles, st.m1_steps);
+                                    st.mtp_cycles, st.copy_cycles, st.m1_steps,
+                                    (long long)ds41::RequestGate::epoch_ms(), st.pause_s, lk.ticket.pauses,
+                                    lk.ticket.active_seconds(), st.decode_pause_s, st.first_sample_s, st.encoder_yields);
                         std::fflush(stdout);
                     } else {
-                        auto st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs, nullptr, &image_spans, cancelled, &creq);
+                        auto st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs, nullptr, &image_spans, cancelled, &creq, &lk);
                         if (st.cancelled || cancelled()) { ::close(cfd); return; }
                         if (!st.error_code.empty()) {
+                            lk.result = ds41::RequestGate::Result::Error;
                             client.send( model_error_http("{\"error\":" + model_output_error_json(st) + "}"));
-                            std::printf("[req] api=chat stream=0 id=%s prompt=%d gen=%d error=%s\n",
-                                        req_id.c_str(), st.prompt_tokens, st.completion_tokens, st.error_code.c_str());
+                            std::printf("[req] api=chat stream=0 id=%s prompt=%d gen=%d error=%s utc_ms=%lld\n",
+                                        req_id.c_str(), st.prompt_tokens, st.completion_tokens, st.error_code.c_str(), (long long)ds41::RequestGate::epoch_ms());
                             std::fflush(stdout);
                             ::close(cfd);
                             return;
@@ -3424,10 +3459,13 @@ int main(int argc, char** argv) {
                         std::string j = "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"message\":" + msg_json + ",\"finish_reason\":\"" + st.finish_reason + "\"}]," + std::string(ubuf) + "}";
                         std::string resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(j.size()) + "\r\n\r\n" + j;
                         client.send( resp);
-                        std::printf("[req] api=chat stream=0 prompt=%d cached=%d disk=%d imgs=%zu gen=%d finish=%s tools=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
+                        if (!client.write_failed) lk.result = ds41::RequestGate::Result::Done;
+                        std::printf("[req] api=chat stream=0 prompt=%d cached=%d disk=%d imgs=%zu gen=%d finish=%s tools=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d) utc_ms=%lld paused=%.6fs yields=%u slot=%.6fs decode_paused=%.6fs first_sample=%.6fs encoder_yields=%u\n",
                                     st.prompt_tokens, st.cached_tokens, eng.kv_disk_last, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
                                     wait_s, tok_s, st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
-                                    st.mtp_cycles, st.copy_cycles, st.m1_steps);
+                                    st.mtp_cycles, st.copy_cycles, st.m1_steps,
+                                    (long long)ds41::RequestGate::epoch_ms(), st.pause_s, lk.ticket.pauses,
+                                    lk.ticket.active_seconds(), st.decode_pause_s, st.first_sample_s, st.encoder_yields);
                         std::fflush(stdout);
                     }
                     ::close(cfd);
@@ -3438,17 +3476,23 @@ int main(int argc, char** argv) {
                     bool wants_stream = parse_chat_req(body).stream;
                     client.cancel_on_eof = wants_stream;
                     auto cancelled = [&]() { return client.cancelled(); };
-                    GateGuard lk(infer_gate, wants_stream, cancelled);
-                    if (!lk.acquired || cancelled()) { ::close(cfd); return; }
+                    // Resolving previous_response_id uses mutable response
+                    // history. Responses can yield to chat, never to each other.
+                    ds41::GateGuard lk(infer_gate, wants_stream, false, ds41::fleet_admission(hdr_block), cancelled);
+                    if (!acquired(lk)) { ::close(cfd); return; }
+                    const double wait_s = lk.ticket.wait_s;
+                    const auto t_tok0 = std::chrono::steady_clock::now();
                     std::string prev_id;
                     ChatReq creq = parse_responses_req(body, resp_store, prev_id);
                     auto raw_ids = tok.encode_chat_v41(
                         creq.messages, creq.tool_schemas_json, creq.thinking, creq.reasoning_effort, encode_json_args_to_dsml);
+                    const double tok_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_tok0).count();
                     std::vector<int32_t> prompt_ids;
                     std::vector<ds41::EncodedImageSpan> image_spans;
                     std::string img_err;
                     if (cancelled()) { ::close(cfd); return; }
                     if (!prepare_multimodal_prompt(eng, raw_ids, creq.image_urls, prompt_ids, image_spans, img_err)) {
+                        lk.result = ds41::RequestGate::Result::Error;
                         std::string ej = "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\"}}";
                         client.send( "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(ej.size()) + "\r\n\r\n" + ej);
                         ::close(cfd);
@@ -3491,14 +3535,15 @@ int main(int argc, char** argv) {
                                     }
                                     client.send( "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"" + msg_id + "\",\"output_index\":" + std::to_string(msg_idx) + ",\"content_index\":0,\"delta\":\"" + json_escape(piece) + "\"}\n\n");
                                 }
-                            }, &image_spans, cancelled, &creq);
+                            }, &image_spans, cancelled, &creq, &lk);
 
                         if (st.cancelled || cancelled()) { ::close(cfd); return; }
                         if (!st.error_code.empty()) {
+                            lk.result = ds41::RequestGate::Result::Error;
                             std::string failed = build_responses_json(resp_id, created_at, creq.model, st);
                             client.send( "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":" + failed + "}\n\n");
-                            std::printf("[req] api=responses stream=1 id=%s prompt=%d gen=%d error=%s\n",
-                                        resp_id.c_str(), st.prompt_tokens, st.completion_tokens, st.error_code.c_str());
+                            std::printf("[req] api=responses stream=1 id=%s prompt=%d gen=%d error=%s utc_ms=%lld\n",
+                                        resp_id.c_str(), st.prompt_tokens, st.completion_tokens, st.error_code.c_str(), (long long)ds41::RequestGate::epoch_ms());
                             std::fflush(stdout);
                             ::close(cfd);
                             return;
@@ -3522,13 +3567,14 @@ int main(int argc, char** argv) {
                         std::string terminal = st.finish_reason == "length" ? "response.incomplete" : "response.completed";
                         client.send( "event: " + terminal + "\ndata: {\"type\":\"" + terminal + "\",\"response\":" + full_j + "}\n\n");
                     } else {
-                        st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs, nullptr, &image_spans, cancelled, &creq);
+                        st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs, nullptr, &image_spans, cancelled, &creq, &lk);
                         std::string j = build_responses_json(resp_id, created_at, creq.model, st);
                         if (st.cancelled || cancelled()) { ::close(cfd); return; }
                         if (!st.error_code.empty()) {
+                            lk.result = ds41::RequestGate::Result::Error;
                             client.send( model_error_http(j));
-                            std::printf("[req] api=responses stream=0 id=%s prompt=%d gen=%d error=%s\n",
-                                        resp_id.c_str(), st.prompt_tokens, st.completion_tokens, st.error_code.c_str());
+                            std::printf("[req] api=responses stream=0 id=%s prompt=%d gen=%d error=%s utc_ms=%lld\n",
+                                        resp_id.c_str(), st.prompt_tokens, st.completion_tokens, st.error_code.c_str(), (long long)ds41::RequestGate::epoch_ms());
                             std::fflush(stdout);
                             ::close(cfd);
                             return;
@@ -3547,10 +3593,13 @@ int main(int argc, char** argv) {
                     if (resp_store.size() >= 64) resp_store.erase(resp_store.begin());
                     resp_store.push_back(StoredResponseState{resp_id, std::move(creq.messages), std::move(creq.image_urls)});
 
-                    std::printf("[req] api=responses stream=%d prompt=%d cached=%d imgs=%zu gen=%d finish=%s tools=%zu prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
-                                int(creq.stream), st.prompt_tokens, st.cached_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
+                    if (!client.write_failed) lk.result = ds41::RequestGate::Result::Done;
+                    std::printf("[req] api=responses stream=%d prompt=%d cached=%d disk=%d imgs=%zu gen=%d finish=%s tools=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d) utc_ms=%lld paused=%.6fs yields=%u slot=%.6fs decode_paused=%.6fs first_sample=%.6fs encoder_yields=%u\n",
+                                int(creq.stream), st.prompt_tokens, st.cached_tokens, eng.kv_disk_last, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(), wait_s, tok_s,
                                 st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
-                                st.mtp_cycles, st.copy_cycles, st.m1_steps);
+                                st.mtp_cycles, st.copy_cycles, st.m1_steps,
+                                (long long)ds41::RequestGate::epoch_ms(), st.pause_s, lk.ticket.pauses,
+                                    lk.ticket.active_seconds(), st.decode_pause_s, st.first_sample_s, st.encoder_yields);
                     std::fflush(stdout);
                     ::close(cfd);
                     return;

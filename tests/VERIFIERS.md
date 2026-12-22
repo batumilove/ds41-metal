@@ -32,9 +32,13 @@ make test-metal
 python3 -B tests/test_verifiers.py
 ```
 
-Python unit-test discovery stays offline. Run `tests/test_api.py` as a
+Python unit-test discovery stays local. The launcher tests use temporary
+loopback fixtures without a model. Run `tests/test_api.py` as a
 script only against a dedicated server configured for those end-to-end
-tests. That script expects authentication and vision support.
+tests. That script expects authentication and vision support. The
+[paged runner](../docs/paged-experts.md#check-against-a-resident-result)
+can start a private authenticated child for these tests. Use a separate
+child for the long, cold comparison with an archived resident answer.
 
 Use a fresh private directory to capture each trial. The following examples
 assume `WEIGHTS` points to the prepared model directory including

@@ -236,16 +236,7 @@ def t_responses_vision():
     return f"in_tok={r['usage']['input_tokens']} | read: {txt.strip()[:80]!r}"
 
 
-# Importing tests during offline discovery must never issue API requests.
-if __name__ == "__main__":
-    BASE = os.environ.get("DS41_URL", "http://127.0.0.1:18088")
-    KEY = os.environ.get("DS41_API_KEY", "").strip()
-    if not KEY and os.environ.get("DS41_KEY_FILE"):
-        KEY = open(os.environ["DS41_KEY_FILE"]).read().strip()
-    HDRS = {"Content-Type": "application/json"}
-    if KEY:
-        HDRS["Authorization"] = f"Bearer {KEY}"
-
+def run_suites():
     ok_all = True
     ok_all &= check("1. Health / Auth / Models", t_health_auth_models)
     ok_all &= check("2. Chat Completions (no-think/t>0/stop)", t_chat_basic)
@@ -258,4 +249,16 @@ if __name__ == "__main__":
     ok_all &= check("9. Responses API Vision (input_image)", t_responses_vision)
 
     print("\n" + ("ALL 9 END-TO-END SUITES PASSED!" if ok_all else "SOME TESTS FAILED!"))
-    sys.exit(0 if ok_all else 1)
+    return ok_all
+
+
+# Importing tests during offline discovery must never issue API requests.
+if __name__ == "__main__":
+    BASE = os.environ.get("DS41_URL", "http://127.0.0.1:18088")
+    KEY = os.environ.get("DS41_API_KEY", "").strip()
+    if not KEY and os.environ.get("DS41_KEY_FILE"):
+        KEY = open(os.environ["DS41_KEY_FILE"]).read().strip()
+    HDRS = {"Content-Type": "application/json"}
+    if KEY:
+        HDRS["Authorization"] = f"Bearer {KEY}"
+    sys.exit(0 if run_suites() else 1)

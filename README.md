@@ -80,6 +80,7 @@ make test-queue test-dual-scheduler test-expert-cache test-engram-blocks
 make test-disk test-sequences test-metal
 python3 -B tests/test_verifiers.py
 python3 -B tests/test_paged_local.py
+python3 -B tests/test_paged_reference.py
 make prefill-verifier slice-verifier dual-verifier duplex-verifier
 ```
 

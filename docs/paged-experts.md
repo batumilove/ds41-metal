@@ -62,17 +62,23 @@ Keep disk KV off during qualification.
 ```sh
 make
 make test-expert-cache test-metal test-dual-scheduler
-make expert-parity expert-lanes expert-requests
+make expert-scales expert-parity expert-lanes expert-requests
 weights="$HOME/.local/share/ds41-zebra/weights"
+./build/expert-scales "$weights"
 ./build/expert-parity "$weights"
 ./build/expert-lanes "$weights"
 ./build/expert-requests "$weights"
 ```
 
-The first diagnostic compares restored logits with the regular loader
-over four real layers. One bank forces eviction. The second compares two
+`expert-scales` reads every routed E8M0 exponent at background disk
+priority. It compares 16,986,931,200 values with the result of packing
+and decoding them, without creating Metal buffers. It requires the full
+checkpoint, even for experts that a short session would never select.
+
+`expert-parity` compares restored logits with the regular loader
+over four real layers. One bank forces eviction. `expert-lanes` compares two
 independent ordered sequences to paired execution with draft weights
-loaded on a synthetic four-layer stack. The third runs the server's request
+loaded on a synthetic four-layer stack. `expert-requests` runs the server's request
 loop with two threads. It uses straight proposals and fixed seeds to test
 repeated pairing, prefill handoffs, unequal lengths and rejected drafts at
 odd positions. Compare the complete token streams and inspect the final
@@ -118,6 +124,34 @@ the bearer token read from that file. Keep the file private. Drain requests,
 then press Control-C in the launcher to release memory and remove the key.
 No process is registered for automatic startup. Keep existing listeners
 and production routing unchanged.
+
+### Check against a resident result
+
+Each command below starts and stops its own private paged server. Choose
+new evidence directories and let the previous process finish first.
+The `resident` mode uses a saved reference from a 40-layer M3 Ultra
+run of checkpoint 1214. It does not allocate an all-resident model or
+make a second network request to another machine.
+
+```sh
+trial=$(mktemp -d)
+python3 -B tests/paged_reference.py --model-dir "$weights" --evidence "$trial/reference" resident
+python3 -B tests/paged_reference.py --model-dir "$weights" --evidence "$trial/api" api
+```
+
+The reference has a 41-token input and 1,024 greedy output tokens.
+The [comparison](../tests/paged_reference.py) checks the SHA-256 of
+the streamed text and reasoning fields, token counts, finish reason and
+zero prefix reuse. A match establishes equality for this completion.
+For any mismatch, retain both receipts and investigate before claiming
+equivalence. Do not regenerate the expected digest from the paged run.
+
+The `api` mode runs the nine [API suites](../tests/test_api.py) with
+local authentication, a 900-second socket timeout and no HTTP proxy
+or redirects. These cover chat, stopping, vision, tool calls and
+continuations, prefix reuse, streaming and the Responses API. Tool
+results are synthetic. No external tools execute. Both modes check
+that all requests drain before stopping the child.
 
 ## What changes
 

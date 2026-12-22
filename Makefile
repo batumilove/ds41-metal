@@ -76,6 +76,11 @@ test-expert-cache:
 	$(CXX) -isysroot "$(DS41_SDK_PATH)" -Isrc -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined tests/expert_cache.cpp -o build/expert-cache-test
 	UBSAN_OPTIONS=halt_on_error=1 ./build/expert-cache-test
 
+.PHONY: expert-scales
+expert-scales:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -Isrc tests/expert_scales.cpp -lz -o build/expert-scales
+
 .PHONY: expert-parity
 expert-parity:
 	mkdir -p build

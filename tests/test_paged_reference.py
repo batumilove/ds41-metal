@@ -60,7 +60,7 @@ class Reference(unittest.TestCase):
             self.assertIsNone(new.call_args.args[1].redirect_request(None))
 
     def test_capacity(self):
-        counters = dict(active=0, queued=0, paused=0, completed=13,
+        counters = dict(active=0, queued=0, paused=0, finishing=0, completed=13,
                         cancelled=0, errors=0, refused=0)
         with patch.object(ref, "HTTPConnection") as connect, contextlib.redirect_stdout(io.StringIO()):
             reply = connect.return_value.getresponse.return_value

@@ -410,8 +410,7 @@ struct EngineConfig {
     uint32_t kv_cold_after_s = 4u * 60u * 60u;
     uint64_t kv_cold_direct_bytes = 64ULL << 20;   // entries at least this large are written to the cold tier at once
     bool yield_prefill = true;
-    // Allocate the verified two-stream target workspace. The HTTP scheduler
-    // remains serial unless its request-level rendezvous is enabled.
+    // Opt in to paired target verification for compatible resident chats.
     bool dual_decode = false;
     uint32_t max_chunk = 8192;
     uint32_t expert_banks = 0; // 0 keeps the original fully resident path.
@@ -502,7 +501,8 @@ struct DS41Engine {
 
     // Exact two-stream target verification primitive. Each lane keeps its own
     // KV, engram and MTP state. The caller must coordinate sampling and commit
-    // state and must provide both sequence buffers.
+    // state and must provide both sequence buffers. Returns the last argmax,
+    // -1 for a preflight decline, or -2 when both sequences must be discarded.
     id<MTLBuffer> second_topk = nil, second_rows = nil;
     double probe_gpu_ms = 0;
     int32_t paired(const int32_t* token_ids, uint32_t M, uint32_t start_pos,

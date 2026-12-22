@@ -44,7 +44,7 @@ def main(dest):
         '-I',dest,'-I',FORK/'src','-fobjc-arc',dest/'engine.mm',HERE/'verify.mm',
         FORK/'src/tokenizer_split.mm','-framework','Accelerate','-framework','Metal',
         '-framework','Foundation','-framework','CoreGraphics','-framework','ImageIO',
-        '-lpthread','-o',binary],check=True)
+        '-lpthread','-lz','-o',binary],check=True)
     print('verify',sha256(binary.read_bytes()).hexdigest())
 
 

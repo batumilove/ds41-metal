@@ -8,7 +8,7 @@ DS41_SDK_PATH=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk python3 bu
 DS41_PROTOCOL_TEST_BINARY="$PWD/protocol-server" python3 test_protocol.py
 ```
 
-The harness compiles the exact server parser, formatter, streaming and cancellation code with AddressSanitizer and UndefinedBehaviorSanitizer. It does not load model weights or require network access.
+The harness compiles the exact server parser, formatter, streaming and cancellation code with AddressSanitizer and UndefinedBehaviorSanitizer. It does not load model weights or require network access. A local socket pair checks write order for a slow receiver and cancellation when the pending output exceeds its limit. The shared-verification error must terminate streaming and Responses requests with an explicit server error.
 
 On macOS hosts whose command-line linker cannot read a newer SDK stub architecture, pass a compatible installed SDK explicitly:
 

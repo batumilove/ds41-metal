@@ -18,7 +18,12 @@ file on the source Mac will break on the destination. Verify every file
 against the source manifest before running. Do not mix views, indexes
 or scales from other revisions. Reserve extra disk space for the OS and
 other services. Measure actual available space after clearing caches.
-APFS snapshots can retain deleted blocks.
+APFS snapshots can retain deleted blocks. Compare remaining bytes and
+the free-space reserve with physical filesystem free space. An estimate
+that includes purgeable blocks can overstate immediately writable space.
+Keep partially copied shards separate from the final model. Verify each
+resumed prefix, publish only a complete directory and independently read
+back the destination after the transfer exits.
 
 ### Optional lossless storage for Engram tables
 
@@ -102,10 +107,14 @@ macOS command line tools. It requires an unused loopback port (default
 18088), 32 GiB physically free and an estimated 144 GiB of available
 memory. Its 12-bank, 8,192-token profile has no disk KV. The preflight
 checks file presence and resources. Verify the full manifest separately.
+The launcher locks the checkpoint directory during a run. This prevents
+another copy of the launcher from loading the same model on a different
+port. A direct invocation of the native binary does not take this lock.
 
 ```sh
 python3 -B scripts/paged_local.py --model-dir "$weights" --preflight
 python3 -B scripts/paged_local.py --model-dir "$weights" --verify "$(mktemp -d)/trial"
+python3 -B scripts/paged_local.py --model-dir "$weights" --verify-tools "$(mktemp -d)/trial"
 python3 -B scripts/paged_local.py --model-dir "$weights" --serve
 ```
 
@@ -117,6 +126,13 @@ requests failed and both sessions drained. The tool is never executed.
 Compare wall rates for the full panel separately from the generation
 rate for each request. The check stops both processes and prints aggregate
 JSON records. The private trial directory contains each server log.
+
+The separate `--verify-tools` comparison uses two new cold starts for
+different tool schemas. It checks the exact function names and arguments,
+token counts, reply text and finish reasons across both schedules. Only
+generated call IDs may differ. The model proposes calls without executing
+them. Both checks require a positive joint-step count and wait through final
+response delivery, including the `finishing` counter.
 
 The foreground command prints the local API base and a temporary
 `key_file` path. Configure the local client with model `deepseek-1214` and

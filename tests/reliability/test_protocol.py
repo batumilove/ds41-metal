@@ -159,6 +159,13 @@ class Protocol(unittest.TestCase):
    self.assertTrue(head.startswith('HTTP/1.1 502'));self.assertEqual(json.loads(body)['error'],error)
    result=json.loads(run('error-responses',code));self.assertEqual(result['status'],'failed');self.assertEqual(result['output'],[]);self.assertEqual(result['error'],error)
  def test_transport_cancel_and_nonstream_half_close(self):self.assertTrue(json.loads(run('transport-test',''))['passed'])
+ def test_slow_socket_order_and_limit(self):self.assertTrue(json.loads(run('delivery-test',''))['passed'])
+ def test_shared_failure_stops_both_streams(self):
+  code='paired_verification_failed'
+  error=json.loads(run('error-sse',code).splitlines()[0][6:])['error']
+  self.assertEqual((error['code'],error['type']),(code,'server_error'))
+  result=json.loads(run('error-responses',code))
+  self.assertEqual((result['status'],result['error']),('failed',error))
  def test_cancellation_stops_emission(self):
   value=json.loads(run('cancel-stream','abcdefgh',3))
   self.assertTrue(value['cancelled']);self.assertEqual(value['finish_reason'],'cancelled');self.assertEqual(''.join(value['fragments']),'abc');self.assertEqual(value['error_code'],'')

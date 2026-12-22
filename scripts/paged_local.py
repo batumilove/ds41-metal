@@ -6,6 +6,7 @@ No permanent service, API key, disk KV, proxy, or remote endpoint.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import fcntl
 import hashlib
 from http.client import HTTPConnection
 import json
@@ -31,6 +32,10 @@ WEATHER = {"type": "function", "function": {
     "name": "get_weather", "description": "Read weather",
     "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
                    "required": ["city"]}}}
+PRICE = {"type": "function", "function": {
+    "name": "lookup_price", "description": "Read stock price",
+    "parameters": {"type": "object", "properties": {"ticker": {"type": "string"}},
+                   "required": ["ticker"]}}}
 
 
 def require(ok, why):
@@ -87,9 +92,28 @@ def owned_listener(pid, port):
 
 
 @contextmanager
+def exclusive_model(weights):
+    # A different choice of port must not allow a second 100+ GiB load.
+    # Lock the directory itself so the verified checkpoint stays unchanged.
+    fd = os.open(weights, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("Another local launcher is using these weights") from exc
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def drained(status):
+    return not any(status[k] for k in ("active", "paused", "queued", "finishing"))
+
+
+@contextmanager
 def child(weights, port, directory):
-    blocked = preflight(weights, port)
-    with tempfile.TemporaryDirectory(prefix="ds41-local-") as tmp:
+    with exclusive_model(weights) as lock_fd, tempfile.TemporaryDirectory(prefix="ds41-local-") as tmp:
+        blocked = preflight(weights, port)
         folder = directory or Path(tmp)
         token = secrets.token_hex(32)
         key = Path(tmp) / "api.key"
@@ -105,7 +129,8 @@ def child(weights, port, directory):
         start = time.monotonic()
         with log.open("xb") as output:
             proc = subprocess.Popen(args, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=output,
-                                    stderr=subprocess.STDOUT, start_new_session=True)
+                                    stderr=subprocess.STDOUT, start_new_session=True,
+                                    pass_fds=(lock_fd,))
         try:
             report("loading", pid=proc.pid, log=str(log))
             while True:
@@ -178,7 +203,15 @@ def stream(lines, start):
                 elapsed_s=round(time.monotonic()-start, 3))
 
 
-def verify_session(weights, port, folder, paired):
+def check_tool(result, name, args):
+    require(result["finish"] == "tool_calls" and len(result["calls"]) == 1, "Bad tool count")
+    call = result["calls"][0]["function"]
+    require(call["name"] == name and json.loads(call["arguments"]) == args, "Tool mismatch")
+    # The server generates a new call ID for every response.
+    return call["name"], call["arguments"]
+
+
+def verify_session(weights, port, folder, paired, tool_pair=False):
     folder.mkdir(mode=0o700)
     with child(weights, port, folder) as (proc, token):
         def http(path, body=None):
@@ -214,9 +247,11 @@ def verify_session(weights, port, folder, paired):
 
         require(ALIAS in {item["id"] for item in http("models")["data"]}, "Model not advertised")
         initial = http("capacity")
-        require(initial["completed"] == initial["active"] == initial["queued"] == 0, "Server busy")
+        require(initial["completed"] == 0 and drained(initial), "Server busy")
         require(initial["session_limit"] == 2 and initial["dual_paired"] == 0, "Bad initial counters")
-        panel = [("text", TEXT, 48), ("code", CODE, 48)]
+        weather = ("weather", "Call get_weather once for Tbilisi.", 128, [WEATHER])
+        price = ("price", "Call lookup_price once for AAPL.", 128, [PRICE])
+        panel = [weather, price] if tool_pair else [("text", TEXT, 48), ("code", CODE, 48)]
         start = time.monotonic()
         if paired:
             barrier = threading.Barrier(2)
@@ -226,33 +261,36 @@ def verify_session(weights, port, folder, paired):
         else:
             results = [ask(*args) for args in panel]
         elapsed = time.monotonic() - start
-        require(all(r["finish"] == "length" and r["n"] == 48 and not r["calls"] and
-                    r["content"].strip() for r in results), "Short or invalid panel completion")
-        require(results[0]["content"] != results[1]["content"], "Identical unrelated responses")
-        report("panel", paired=paired, wall_s=round(elapsed,3), total_tokens=96,
-               wall_tokens_per_second=round(96 / elapsed,3))
-        if not paired:
+        if tool_pair:
+            actions = [check_tool(results[0], "get_weather", {"city": "Tbilisi"}),
+                       check_tool(results[1], "lookup_price", {"ticker": "AAPL"})]
+        else:
+            require(all(r["finish"] == "length" and r["n"] == 48 and not r["calls"] and
+                        r["content"].strip() for r in results), "Short or invalid panel completion")
+            require(results[0]["content"] != results[1]["content"], "Identical unrelated responses")
+            actions = [None, None]
+        total = sum(r["n"] for r in results)
+        report("panel", paired=paired, tools=tool_pair, wall_s=round(elapsed,3),
+               total_tokens=total, wall_tokens_per_second=round(total / elapsed,3))
+        if not paired and not tool_pair:
             ok = ask("short", "Reply with only OK.", 32)
             require(ok["finish"] == "stop" and ok["content"].strip()=="OK" and not ok["calls"],
                     "Short answer mismatch")
-            tool = ask("tool", "Call get_weather once for Tbilisi.", 128, [WEATHER])
-            require(tool["finish"]=="tool_calls" and len(tool["calls"])==1, "Bad tool count")
-            call = tool["calls"][0]["function"]
-            require(call["name"]=="get_weather" and json.loads(call["arguments"])=={"city":"Tbilisi"},
-                    "Tool mismatch")
+            check_tool(ask(*weather), "get_weather", {"city": "Tbilisi"})
         deadline = time.monotonic() + 10
         while True:
             snapshot = http("capacity")
-            if not any(snapshot[k] for k in ("active","paused","queued")):
+            if drained(snapshot):
                 break
             require(time.monotonic() < deadline, "Requests did not drain")
             time.sleep(0.1)
         report("capacity", paired=paired, **snapshot)
-        require(snapshot["completed"] == (2 if paired else 4) and
+        require(snapshot["completed"] == (2 if paired or tool_pair else 4) and
                 not any(snapshot[k] for k in ("errors","cancelled","refused")), "Bad final counters")
         require(snapshot["dual_paired"] > 0 if paired else snapshot["dual_paired"] == 0,
                 "Incorrect pairing counters")
-        return [(r["content"],r["finish"],r["n"],r["usage"]["prompt_tokens"]) for r in results]
+        return [(r["content"], r["finish"], r["n"], r["usage"]["prompt_tokens"], action)
+                for r, action in zip(results, actions)]
 
 
 def main():
@@ -264,10 +302,13 @@ def main():
     action.add_argument("--serve", action="store_true", help="serve in the foreground")
     action.add_argument("--preflight", action="store_true", help="check prerequisites only")
     action.add_argument("--verify", type=Path, metavar="DIR", help="run two cold starts in a new directory")
+    action.add_argument("--verify-tools", type=Path, metavar="DIR",
+                        help="compare two different tool schemas serially and concurrently")
     args = parser.parse_args()
     weights = args.model_dir.resolve(strict=True)
     if args.preflight:
-        preflight(weights, args.port)
+        with exclusive_model(weights):
+            preflight(weights, args.port)
         return
     def interrupt(*_):
         raise KeyboardInterrupt
@@ -279,11 +320,14 @@ def main():
         except KeyboardInterrupt:
             pass
         return
-    args.verify.mkdir(mode=0o700)
-    a = verify_session(weights, args.port, args.verify / "serial", False)
-    b = verify_session(weights, args.port, args.verify / "paired", True)
+    directory = args.verify or args.verify_tools
+    tools = args.verify_tools is not None
+    directory.mkdir(mode=0o700)
+    a = verify_session(weights, args.port, directory / "serial", False, tools)
+    b = verify_session(weights, args.port, directory / "paired", True, tools)
     require(a == b, "Serial and concurrent responses differ")
-    report("verified", calls=6, fresh_pairs=1, identical_output_tokens=sum(v[2] for v in a))
+    report("verified", calls=4 if tools else 6, tools=tools, fresh_pairs=1,
+           identical_output_tokens=sum(v[2] for v in a))
 
 
 if __name__ == "__main__":

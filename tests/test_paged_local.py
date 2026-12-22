@@ -48,7 +48,7 @@ class Stub(BaseHTTPRequestHandler):
             self.reply(json.dumps(dict(data=[dict(id="deepseek-1214")])))
         else:
             assert self.path=="/v1/capacity"
-            self.reply(json.dumps(dict(completed=completed, active=0, queued=0, paused=0,
+            self.reply(json.dumps(dict(completed=completed, active=0, queued=0, paused=0, finishing=0,
                 session_limit=2, dual_paired=int(paired and completed>0), refused=0, cancelled=0, errors=0)))
     def do_POST(self):
         global completed
@@ -60,9 +60,10 @@ class Stub(BaseHTTPRequestHandler):
         tokens, finish = 48, "length"
         d={"content":q["messages"][0]["content"][:10]}
         if "tools" in q:
-            assert not paired
             tokens,finish=40,"tool_calls"
-            d={"tool_calls":[{"function":dict(name="get_weather",arguments='{"city":"Tbilisi"}')}]}
+            name=q["tools"][0]["function"]["name"]
+            args={"city":"Tbilisi"} if name=="get_weather" else {"ticker":"AAPL"}
+            d={"tool_calls":[{"id":str(completed),"function":dict(name=name,arguments=json.dumps(args))}]}
         elif q["max_tokens"]==32:
             tokens,finish=1,"stop"
             d={"content":"OK"}
@@ -123,6 +124,19 @@ class PagedLocal(unittest.TestCase):
         self.assertEqual([e["dual_paired"] for e in events if e["stage"]=="capacity"],[0,1])
         self.assertNotIn("Bearer",buf.getvalue())
 
+    @unittest.skipUnless(sys.platform=="darwin","uses macOS listener ownership checks")
+    def test_two_tool_schemas(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            a=local.verify_session(self.weights,self.port,self.root/"serial",False,True)
+            os.environ["TEST_PAGED_PAIR"]="1"
+            b=local.verify_session(self.weights,self.port,self.root/"paired",True,True)
+        self.assertEqual(a,b)
+        self.assertEqual([r[-1][0] for r in a], ["get_weather","lookup_price"])
+        mismatch = dict(finish="tool_calls",calls=[dict(function=dict(name="get_weather",
+                                                                      arguments='{"ticker":"AAPL"}'))])
+        with self.assertRaisesRegex(RuntimeError,"Tool mismatch"):
+            local.check_tool(mismatch,"get_weather",{"city":"Tbilisi"})
+
     def test_guards(self):
         with socket.socket() as s:
             s.bind(("127.0.0.1",self.port))
@@ -135,6 +149,21 @@ class PagedLocal(unittest.TestCase):
         (self.weights/"model-00003-of-00082.safetensors").unlink()
         with self.assertRaisesRegex(RuntimeError,"Missing model-00003"):
             local.preflight(self.weights,self.port)
+
+    def test_one_copy(self):
+        initial = set(self.weights.iterdir())
+        with local.exclusive_model(self.weights):
+            with self.assertRaisesRegex(RuntimeError, "Another local launcher"):
+                with local.child(self.weights, self.port, None):
+                    self.fail("duplicated the load")
+        with local.exclusive_model(self.weights):
+            self.assertEqual(initial, set(self.weights.iterdir()))
+
+    def test_wait_for_output(self):
+        idle = dict(active=0, queued=0, paused=0, finishing=0)
+        self.assertTrue(local.drained(idle))
+        for key in idle:
+            self.assertFalse(local.drained(dict(idle, **{key:1})))
 
     def test_stream_guards(self):
         item={"choices":[dict(delta={"content":"a"},finish_reason="stop")],

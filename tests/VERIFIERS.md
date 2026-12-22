@@ -74,11 +74,15 @@ over twelve. Each lane's odd compressed KV tail uses its own packed row
 offset when a proposal is rejected.
 
 Run `make test-dual-scheduler` for CPU checks of consecutive pairs,
-prefill switches, explicit declines, early exits and admission order.
+prefill switches, explicit declines, early exits, input gaps, admission
+order and final delivery. A preflight decline can fall back to serial
+verification. Missing history or an invalid result ends both requests
+before sampling. The lane probe checks both error codes on fresh lanes.
 `python3 -B tests/test_verifiers.py` exercises the server rejection call
 against distinguishable rows at every legal base and accepted count.
 The [paged expert guide](../docs/paged-experts.md) covers the separate
-resident comparison, the paged request probe and the two cold API starts.
+resident comparison, the paged request probe and the cold API comparisons
+with and without tools.
 The launcher fixture uses only a temporary synthetic loopback listener.
 
 The 40-layer variants and the 21-layer prefix producer require an exclusive

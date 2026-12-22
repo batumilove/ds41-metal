@@ -18,6 +18,7 @@ headers='''#include "TOKENIZER_FILE"
 #include <condition_variable>
 #include <chrono>
 #include <sys/socket.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <cerrno>
 #include <csignal>
@@ -73,6 +74,42 @@ int main(int argc,char** argv) {
   for(int i=0;i<256;i++){tok.byte_to_id[i]=i;tok.id_to_str.push_back(std::string(1,char(i)));}
   auto ids=tok.encode_chat_v41(req.messages,req.tool_schemas_json,req.thinking,req.reasoning_effort,encode_json_args_to_dsml);
   std::cout<<tok.decode(ids);return 0;
+ }
+ if(mode=="delivery-test") {
+  // A slow SSE socket must not hold up the other lane. Force partial writes,
+  // check their order on final drain and reject a permanently blocked client.
+  int fds[2];
+  if(socketpair(AF_UNIX,SOCK_STREAM,0,fds))return 18;
+  int size=4096;
+  if(setsockopt(fds[0],SOL_SOCKET,SO_SNDBUF,&size,sizeof size))return 19;
+  ClientConnection c{fds[0]};
+  std::string expected;
+  for(int i=0;i<16;++i) {
+   std::string block(8192,char('a'+i));
+   expected+=block;
+   c.stream(block);
+  }
+  if(c.pending.empty() || c.write_failed || !(fcntl(fds[0],F_GETFL)&O_NONBLOCK))return 20;
+  std::string got;
+  std::thread reader([&] {
+   char data[4096];
+   ssize_t count;
+   while((count=recv(fds[1],data,sizeof data,0))>0)got.append(data,size_t(count));
+  });
+  bool sent=c.send("done");
+  shutdown(fds[0],SHUT_WR);
+  reader.join();
+  if(!sent || got!=expected+"done" || !c.pending.empty() ||
+     (fcntl(fds[0],F_GETFL)&O_NONBLOCK))return 21;
+  close(fds[0]); close(fds[1]);
+  if(socketpair(AF_UNIX,SOCK_STREAM,0,fds))return 22;
+  ClientConnection slow{fds[0]};
+  if(setsockopt(fds[0],SOL_SOCKET,SO_SNDBUF,&size,sizeof size))return 23;
+  slow.stream(std::string(ClientConnection::max_pending*2,'x'));
+  if(!slow.write_failed || !slow.stream_cancelled() || slow.pending.size()>ClientConnection::max_pending)
+   return 24;
+  close(fds[0]); close(fds[1]);
+  std::cout<<"{\"passed\":true}";return 0;
  }
  if(mode=="transport-test") {
   int fds[2];if(socketpair(AF_UNIX,SOCK_STREAM,0,fds))return 8;

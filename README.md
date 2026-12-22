@@ -18,10 +18,12 @@ enters as another request and can reuse an exact cached prefix. No slot is
 reserved between calls.
 
 With `--dual-decode`, check for `dual_primitive=1` and
-`dual_scheduler=paired-compatible` at startup. Two compatible text chat
-requests can share a target pass when their combined verification width
-fits twelve rows. Each keeps its own sampler, token history and rollback
-position. One request proceeds immediately when no match is available.
+`dual_scheduler=paired-compatible` at startup. Two compatible text chats,
+including chats declaring different tools, can share a target pass for
+straight neural proposals of at most twelve rows combined. Each keeps its
+own sampler, tool schema, token history and rollback position. A compatible
+request at the head of the queue can enter on the next safe decode boundary.
+One request proceeds immediately when no match is available.
 Inspect changes in `dual_paired` and `dual_declined` on `/v1/capacity`
 to distinguish paired steps from ordinary time sharing. A pair of open
 connections alone does not demonstrate shared model work.
@@ -45,6 +47,9 @@ the next eligible request. It cannot evict two resident sequences.
 
 * Read `GET /v1/capacity` for aggregate queue, pause and wait counters.
   The normal API authorization applies. A read makes no reservation.
+  A reply can still be in transmission after inference releases its slot.
+  Wait for `active`, `paused`, `queued` and `finishing` to reach zero before
+  stopping an idle instance. Check for established clients too.
 * Send `X-DS41-Admission: fleet` on each actual request for an atomic
   admission decision. Busy responses use HTTP 429 and `Retry-After: 5`.
   Other clients can still queue. Their load counts toward the fleet limit.

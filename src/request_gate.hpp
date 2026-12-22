@@ -32,6 +32,8 @@ public:
         bool guest_eligible = false;
         bool paired = false;
         bool dual_eligible = false;
+        bool decoding = false;
+        bool output_only = false;
         uint64_t dual_key = 0;
         bool fleet = false;
         bool refused = false;
@@ -48,7 +50,7 @@ public:
         }
     };
     struct Status {
-        unsigned active, paused, queued, urgent, admit;
+        unsigned active, paused, queued, urgent, admit, finishing;
         uint64_t finished, cancelled, refused, errors, handoffs;
         double active_s, oldest_s, median_s;
         unsigned samples;
@@ -59,6 +61,7 @@ public:
               << ",\"inference_slots\":1,\"session_limit\":2,\"active\":" << active
               << ",\"paused\":" << paused << ",\"queued\":" << queued
               << ",\"queued_interactive\":" << urgent << ",\"admit\":" << admit
+              << ",\"finishing\":" << finishing
               << ",\"hold\":" << (hold ? "true" : "false")
               << ",\"active_s\":" << active_s << ",\"oldest_wait_s\":" << oldest_s
               << ",\"wait_samples\":" << samples << ",\"wait_p50_s\":" << median_s
@@ -71,10 +74,14 @@ public:
 private:
     std::mutex mu;
     std::condition_variable cv;
+    // Only one resident can be waiting for the engine. Don't wake every
+    // queued HTTP request on each pair of decode steps.
+    std::condition_variable turn;
     std::deque<Ticket*> pending;
     Ticket* active = nullptr;
     Ticket* suspended = nullptr;
     Ticket* reserved = nullptr;
+    unsigned finishing = 0;
     bool maintenance = false;
     std::atomic<unsigned> eligible_waiting{0};
     std::deque<double> waits;
@@ -97,14 +104,8 @@ private:
         for (auto* t : pending) if (t->interactive) return t;
         return pending.front();
     }
-    Ticket* partner(const Ticket& t, uint64_t key) const {
-        if (active != &t || !t.dual_eligible || t.dual_key != key ||
-            t.paired != (suspended != nullptr)) return nullptr;
-        // A suspended lane already owns the spare sequence. A third caller
-        // cannot displace it. For a new guest honor the ordinary queue order.
-        auto* p = suspended ? suspended : next(Clock::now());
-        return p && p != &t && p->guest_eligible && p->dual_eligible &&
-               p->dual_key == key ? p : nullptr;
+    static bool compatible(const Ticket& a, const Ticket& b) {
+        return a.dual_eligible && b.dual_eligible && a.dual_key == b.dual_key;
     }
     Status state(Time now) {
         const auto queued = unsigned(pending.size());
@@ -129,7 +130,7 @@ private:
         const unsigned limit = pressure ? 1 : 2;
         const unsigned avail = load < limit ? limit - load : 0;
         return {running, paused, queued, unsigned(std::count_if(pending.begin(), pending.end(),
-                [](auto* p) { return p->interactive; })), avail, completed, cancelled,
+                [](auto* p) { return p->interactive; })), avail, finishing, completed, cancelled,
                 refused, errors, handoffs, active ? active->active_seconds(now) : 0,
                 oldest, md, unsigned(waits.size()), pressure};
     }
@@ -145,7 +146,25 @@ private:
         suspended = nullptr;
         reserved = nullptr;
         if (!active && pending.empty()) idle_since = Clock::now();
-        cv.notify_all();
+        if (active) turn.notify_one();
+        else cv.notify_all();
+    }
+    void return_slot(Ticket& t) {
+        if (active != &t) std::abort();
+        state(Clock::now());
+        resume();
+    }
+    void suspend(std::unique_lock<std::mutex>& lk, Ticket& t, Time begin) {
+        active = suspended;
+        if (active) ++handoffs;
+        suspended = &t;
+        if (active) turn.notify_one();
+        else cv.notify_all();
+        turn.wait(lk, [&]{ return active == &t; });
+        t.paired = suspended != nullptr;
+        t.slice = Clock::now();
+        t.paused_s += seconds(t.slice-begin);
+        ++t.pauses;
     }
 public:
     explicit RequestGate(Duration starvation_limit = std::chrono::seconds(12),
@@ -194,14 +213,23 @@ public:
         }
     }
     enum class Result { Done, Cancelled, Error };
+    // No more engine access after this call. The handler still owns the
+    // socket and reports a single final result after delivering the response.
+    void finish_inference(Ticket& t) {
+        std::lock_guard<std::mutex> lk(mu);
+        return_slot(t);
+        t.output_only = true;
+        ++finishing;
+    }
     void release(Ticket& t, Result result = Result::Done) {
         std::lock_guard<std::mutex> lk(mu);
-        if (active != &t) std::abort();
-        state(Clock::now());
+        if (t.output_only) {
+            t.output_only = false;
+            --finishing;
+        } else return_slot(t);
         if (result == Result::Done) ++completed;
         else if (result == Result::Cancelled) ++cancelled;
         else ++errors;
-        resume();
     }
     // Cheap poll before allocating the second sequence. Recheck under lock
     // after the buffers are ready, since the waiting client can disconnect.
@@ -214,13 +242,6 @@ public:
         auto* p = next(now);
         return p && p->guest_eligible;
     }
-    // A solo request must never idle waiting for a speculative partner.
-    // Check again at the next eligible step if a guest arrives later.
-    bool can_offer_dual(const Ticket& t, uint64_t key) {
-        if (!t.paired && !eligible_waiting.load(std::memory_order_relaxed)) return false;
-        std::lock_guard<std::mutex> lk(mu);
-        return partner(t,key) != nullptr;
-    }
     // Give a newly waiting client its first turn sooner. Once both
     // clients have started, keep the full slice to limit switch overhead.
     Duration budget(const Ticket& t) const {
@@ -228,6 +249,15 @@ public:
     }
     bool due(const Ticket& t) {
         if (!t.paired && !eligible_waiting.load(std::memory_order_relaxed)) return false;
+        // At a safe decode boundary, admit a compatible head-of-queue
+        // without waiting for the ordinary time slice to expire. Never
+        // bypass an earlier or higher priority request to find a partner.
+        if (!t.paired && t.dual_eligible && t.decoding) {
+            std::lock_guard<std::mutex> lk(mu);
+            auto* p = next(Clock::now());
+            if (active == &t && !suspended && p && p->guest_eligible &&
+                compatible(t,*p)) return true;
+        }
         return Clock::now()-t.slice >= budget(t) && can_offer(t);
     }
     bool offer(Ticket& t) {
@@ -236,61 +266,24 @@ public:
         if (active != &t) return false;
         if (suspended) {
             if (begin-t.slice < quantum) return false;
-            active = suspended;
-            ++handoffs;
         } else {
             auto* p = next(begin);
             if (!p || !p->guest_eligible) return false;
+            // The head may have changed while allocating the second KV.
+            if (t.dual_eligible && t.decoding && begin-t.slice < budget(t) &&
+                !compatible(t,*p)) return false;
             reserved = p;
-            active = nullptr;
         }
-        suspended = &t;
-        cv.notify_all();
-        cv.wait(lk, [&]{ return active == &t; });
-        t.paired = suspended != nullptr;
-        t.slice = Clock::now();
-        t.paused_s += seconds(t.slice-begin);
-        ++t.pauses;
+        suspend(lk, t, begin);
         return true;
     }
-    bool offer_dual(Ticket& t, uint64_t key) {
-        std::unique_lock<std::mutex> lk(mu);
-        const auto begin = Clock::now();
-        auto* p = partner(t,key);
-        if (!p) return false;
-        if (suspended) {
-            active = suspended;
-            ++handoffs;
-        } else {
-            reserved = p;
-            active = nullptr;
-        }
-        suspended = &t;
-        cv.notify_all();
-        cv.wait(lk, [&]{ return active == &t; });
-        t.paired = suspended != nullptr;
-        t.slice = Clock::now();
-        t.paused_s += seconds(t.slice-begin);
-        ++t.pauses;
-        return true;
-    }
-    // Pair handoffs are a two-phase rendezvous around one exact GPU step.
-    // They intentionally bypass the normal time quantum, then block until
-    // the other request has completed its half of the step. Ordinary
-    // scheduling continues through offer() after this rendezvous.
+    // Transfer ownership only between two resident streams at complete
+    // decode boundaries. A queued request cannot replace either stream.
     bool pair_offer(Ticket& t) {
         std::unique_lock<std::mutex> lk(mu);
-        if (active != &t || !suspended) return false;
-        const auto begin = Clock::now();
-        active = suspended;
-        suspended = &t;
-        ++handoffs;
-        cv.notify_all();
-        cv.wait(lk, [&]{ return active == &t; });
-        t.paired = suspended != nullptr;
-        t.slice = Clock::now();
-        t.paused_s += seconds(t.slice-begin);
-        ++t.pauses;
+        if (active != &t || !suspended || !t.decoding || !suspended->decoding ||
+            !compatible(t,*suspended)) return false;
+        suspend(lk, t, Clock::now());
         return true;
     }
     // Install a fresh guest sequence once. For subsequent handoffs the

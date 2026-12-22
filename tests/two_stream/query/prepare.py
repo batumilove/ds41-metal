@@ -41,7 +41,7 @@ def main(dest, kind):
         '-I.','-I',FORK/'src','-fobjc-arc','engine.mm','verify.mm',
         FORK/'src/tokenizer_split.mm','-framework','Accelerate','-framework','Metal',
         '-framework','Foundation','-framework','CoreGraphics','-framework','ImageIO',
-        '-lpthread','-o','verify'], cwd=dest, check=True)
+        '-lpthread','-lz','-o','verify'], cwd=dest, check=True)
     for f in sorted(dest.iterdir()):
         print('joined', kind, f.name, hashlib.sha256(f.read_bytes()).hexdigest())
 

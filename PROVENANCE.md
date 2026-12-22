@@ -69,5 +69,23 @@ full logits and hidden values in isolation. See the
 not modify the downloaded weights. A deployment requires its own
 qualification and a separate release decision.
 
+## Private paged variant
+
+The [paged loader](docs/paged-experts.md) starts from fork commit
+`5b3b162c5037d7cf7f0c597e32eb730af90433c7`. The later tool-compatible
+scheduler and transport changes come from the MIT release
+`candidate377tools1`. Its manifest records origin
+`190a3246b03f4b5c87efd0694ec448746c000542` and has SHA-256
+`fde979823e4730d703713059a4fa0e1899844ff75e4f9f0500aff6f967aa5918`.
+All 19 files matched both the staged and installed release. The paged
+variant retains that release's request gate, pairing coordinator and
+shaders. It adds bounded expert storage, optional lossless Engram blocks,
+working-set checks and a separate local launcher.
+
+Keep the target's binary digest, source manifest and test results
+together. The resident disk-tier report above applies only to the older
+build. The paged profile uses memory-only KV. Its [verification
+procedure](tests/VERIFIERS.md) includes full and partial layer checks.
+
 License: MIT, as upstream. The original checkpoint is not part of this
 repository.

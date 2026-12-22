@@ -28,6 +28,19 @@ static Results run(DS41Engine& e, bool both) {
         e.reset_kv();
         flip();
     }
+    // A recoverable decline and a missing history have different semantics.
+    // Neither may write to the fresh lanes before the first valid step.
+    if (both) {
+        int32_t ids[]{300,301};
+        assert(e.paired(nullptr,2,0,1,0,nullptr)==-1);
+        e.radius113=2.45f;
+        assert(e.paired(ids,2,0,1,0,nullptr)==-1);
+        e.radius113=0.f;
+        assert(e.paired(ids,2,1,1,0,nullptr)==-2);
+        assert(e.paired(ids,2,0,1,1,nullptr)==-2);
+        assert(e.live_tokens.empty() && e.spare.live.empty());
+        assert(e.engram.seq_cache.empty() && e.spare.seq.empty());
+    }
     std::mt19937 rng(412);
     unsigned a=0,b=0;
     for (const auto& widths : {std::pair{2u,3u},{1u,4u},{5u,2u},{6u,6u},{2u,1u},{1u,1u}}) {

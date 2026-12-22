@@ -88,7 +88,7 @@ def check_drained(port, headers, count):
             status = json.loads(response.read())
         finally:
             conn.close()
-        if not any(status[k] for k in ("active", "paused", "queued")):
+        if local.drained(status):
             break
         local.require(time.monotonic() < deadline, "Private requests are still running")
         time.sleep(0.1)

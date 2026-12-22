@@ -8,12 +8,11 @@
 #include <memory>
 #include <mutex>
 
-// Coordinates one exact target-verification step between two compatible
-// requests. The first request moves its engine state into the spare lane and
-// waits. The second request runs the paired GPU primitive, then hands control
-// back so each request can sample and commit its own lane. Requests that do
-// not reach the same eligible point use the decline handshake and continue
-// through the ordinary serial path.
+// Coordinate one target-verification step at a time. A new guest starts in
+// the spare lane. Later rounds resume the same two requests. The second
+// request runs the paired GPU primitive, then hands control back so each
+// request can sample and commit its own lane. An incompatible proposal
+// takes the decline path and both requests continue serially.
 struct DualPairStep {
     enum Role { None, First, Second } role = None;
     std::shared_ptr<void> round;
@@ -47,8 +46,6 @@ class DualPairCoordinator {
     }
 
 public:
-    static constexpr auto partner_wait = std::chrono::milliseconds(250);
-
     template<class Engine>
     DualPairStep begin(Engine& eng, ds41::GateGuard& guard,
                        const int32_t* tokens, uint32_t width, uint32_t pos,
@@ -63,6 +60,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu);
             if (!pending) {
+                if (!guard.gate.can_offer_dual(guard.ticket,key)) return out;
                 round = std::make_shared<Round>();
                 round->first.owner = &guard.ticket;
                 round->first.pos = pos;
@@ -89,12 +87,10 @@ public:
             return out;
 
         if (first) {
-            if (!guard.gate.wait_for_dual_partner(guard.ticket, key, partner_wait)) {
-                std::lock_guard<std::mutex> lk(mu);
-                if (pending == round) pending.reset();
-                return out;
-            }
-            if (!eng.exchange_prefill_sequence()) {
+            // Only install a fresh sequence for a new guest. A suspended
+            // partner restores its own lane upon return from its last yield.
+            const bool initial = !guard.ticket.paired;
+            if (initial && !eng.exchange_prefill_sequence()) {
                 std::lock_guard<std::mutex> lk(mu);
                 if (pending == round) pending.reset();
                 return out;
@@ -109,12 +105,12 @@ public:
                 round->waiting = false;
             }
             if (!moved) {
-                eng.exchange_prefill_sequence();
+                if (initial && !eng.exchange_prefill_sequence()) std::abort();
                 std::lock_guard<std::mutex> lk(mu);
                 if (pending == round) pending.reset();
                 return out;
             }
-            eng.exchange_prefill_sequence();
+            if (!eng.exchange_prefill_sequence()) std::abort();
             bool aborted = false;
             {
                 std::lock_guard<std::mutex> lk(mu);
@@ -128,11 +124,14 @@ public:
                 }
                 ++declined_steps;
                 if (pending == round) pending.reset();
+                // A prefill yield or peer exit is already a complete turn.
+                // Only an explicit decline has a second handshake to finish.
+                if (!round->aborted) return out;
             }
             // The second request may be waiting in pair_offer. Complete the
             // decline handshake before returning to serial execution.
             const bool back = guard.gate.pair_offer(guard.ticket);
-            if (back) eng.exchange_prefill_sequence();
+            if (back && !eng.exchange_prefill_sequence()) std::abort();
             return out;
         }
 
@@ -140,6 +139,9 @@ public:
         std::copy_n(tokens, width, both.data());
         std::copy_n(round->first.tokens.data(), round->first.width, both.data() + width);
         double gpu = 0;
+        // Both samplers need the same complete head after the lane exchange,
+        // which discards the per-forward sparse projection metadata.
+        eng.radius113 = 0.f;
         const int32_t rc = eng.paired(both.data(), width + round->first.width,
                                       pos, width, round->first.pos, &gpu);
         {
@@ -154,7 +156,7 @@ public:
         }
         const bool moved = guard.gate.pair_offer(guard.ticket);
         if (!moved) return out;
-        eng.exchange_prefill_sequence();
+        if (!eng.exchange_prefill_sequence()) std::abort();
         if (rc < 0) return out;
         out.role = DualPairStep::Second;
         out.round = round;
@@ -176,7 +178,7 @@ public:
             if (pending == as_round(step)) pending.reset();
         }
         const bool moved = guard.gate.pair_offer(guard.ticket);
-        if (moved) eng.exchange_prefill_sequence();
+        if (moved && !eng.exchange_prefill_sequence()) std::abort();
     }
 
     template<class Engine>
@@ -188,9 +190,9 @@ public:
         }
         const bool moved = guard.gate.pair_offer(guard.ticket);
         if (!moved) return;
-        eng.exchange_prefill_sequence();
+        if (!eng.exchange_prefill_sequence()) std::abort();
         const bool back = guard.gate.pair_offer(guard.ticket);
-        if (back) eng.exchange_prefill_sequence();
+        if (back && !eng.exchange_prefill_sequence()) std::abort();
     }
 
     uint64_t paired_count() const { return paired_steps.load(std::memory_order_relaxed); }

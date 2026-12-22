@@ -2474,7 +2474,9 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                             next_tok = target_tok;
                             if (!emit_tok(next_tok)) cont = false;
                             pos = pos_before + uint32_t(accepted + 1);
-                            eng.rollback_r2_tail(uint32_t(accepted), (pos & 1u) != 0u);
+                            // The compressed-tail snapshots use the same packed
+                            // row offsets as the logits, even after lane swaps.
+                            eng.rollback_r2_tail(verify_base + uint32_t(accepted), (pos & 1u) != 0u);
                             // This branch has neither a committed alternate
                             // leaf nor a match. Count rejected trunk rows only.
                             if(cont && ran_mtp && !used_copy_only && pos>pos_before && pos-pos_before<M_trunk)
@@ -2593,6 +2595,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     }
 
     st.decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
+    if (owner) st.pause_s = owner->ticket.paused_s;
     st.decode_pause_s = st.pause_s - prefill_pause_s; // public generation rate uses full wall time
     if (cnt_ver >= 10) {
         std::printf("[cal] avgM=%.2f lat=(%.1f+%.1f*(M-1),d=%.1f) | ",

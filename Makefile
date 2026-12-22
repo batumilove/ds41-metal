@@ -85,6 +85,10 @@ expert-parity:
 expert-lanes: slice-sources
 	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc build/slice/engine.mm src/tokenizer_split.mm tests/expert_lanes.mm $(LDFLAGS) -o build/expert-lanes
 
+.PHONY: expert-requests
+expert-requests: slice-sources
+	$(CXX) $(CXXFLAGS) -Wno-unused-function $(OBJCXX) -Isrc build/slice/engine.mm src/tokenizer_split.mm build/slice/requests.mm $(LDFLAGS) -o build/expert-requests
+
 .PHONY: test-engram-blocks
 test-engram-blocks:
 	mkdir -p build

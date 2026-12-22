@@ -97,6 +97,15 @@ private:
         for (auto* t : pending) if (t->interactive) return t;
         return pending.front();
     }
+    Ticket* partner(const Ticket& t, uint64_t key) const {
+        if (active != &t || !t.dual_eligible || t.dual_key != key ||
+            t.paired != (suspended != nullptr)) return nullptr;
+        // A suspended lane already owns the spare sequence. A third caller
+        // cannot displace it. For a new guest honor the ordinary queue order.
+        auto* p = suspended ? suspended : next(Clock::now());
+        return p && p != &t && p->guest_eligible && p->dual_eligible &&
+               p->dual_key == key ? p : nullptr;
+    }
     Status state(Time now) {
         const auto queued = unsigned(pending.size());
         const auto running = unsigned(active != nullptr);
@@ -205,21 +214,12 @@ public:
         auto* p = next(now);
         return p && p->guest_eligible;
     }
-    // Wait briefly for a compatible second request to enter the queue. This
-    // keeps the active request from racing past the pairing point before a
-    // concurrently arriving request has had a chance to acquire the gate.
-    bool wait_for_dual_partner(const Ticket& t, uint64_t key, Duration timeout) {
-        std::unique_lock<std::mutex> lk(mu);
-        if (active != &t) return false;
-        const auto until = Clock::now() + timeout;
-        for (;;) {
-            if (active != &t) return false;
-            for (auto* p : pending) {
-                if (p != &t && p->guest_eligible && p->dual_eligible && p->dual_key == key)
-                    return true;
-            }
-            if (cv.wait_until(lk, until) == std::cv_status::timeout) return false;
-        }
+    // A solo request must never idle waiting for a speculative partner.
+    // Check again at the next eligible step if a guest arrives later.
+    bool can_offer_dual(const Ticket& t, uint64_t key) {
+        if (!t.paired && !eligible_waiting.load(std::memory_order_relaxed)) return false;
+        std::lock_guard<std::mutex> lk(mu);
+        return partner(t,key) != nullptr;
     }
     // Give a newly waiting client its first turn sooner. Once both
     // clients have started, keep the full slice to limit switch overhead.
@@ -256,13 +256,15 @@ public:
     bool offer_dual(Ticket& t, uint64_t key) {
         std::unique_lock<std::mutex> lk(mu);
         const auto begin = Clock::now();
-        if (active != &t || suspended) return false;
-        auto p = std::find_if(pending.begin(), pending.end(), [&](auto* q) {
-            return q->guest_eligible && q->dual_eligible && q->dual_key == key;
-        });
-        if (p == pending.end()) return false;
-        reserved = *p;
-        active = nullptr;
+        auto* p = partner(t,key);
+        if (!p) return false;
+        if (suspended) {
+            active = suspended;
+            ++handoffs;
+        } else {
+            reserved = p;
+            active = nullptr;
+        }
         suspended = &t;
         cv.notify_all();
         cv.wait(lk, [&]{ return active == &t; });
@@ -282,9 +284,10 @@ public:
         const auto begin = Clock::now();
         active = suspended;
         suspended = &t;
+        ++handoffs;
         cv.notify_all();
         cv.wait(lk, [&]{ return active == &t; });
-        t.paired = true;
+        t.paired = suspended != nullptr;
         t.slice = Clock::now();
         t.paused_s += seconds(t.slice-begin);
         ++t.pauses;

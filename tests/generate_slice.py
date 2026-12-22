@@ -42,3 +42,10 @@ shortlist=full[full.index('        // Build zero-quantization All-ASCII'):full.i
 main=(root/'tests/slice.mm').read_text()
 (dest/'engine.mm').write_text(engine)
 (dest/'driver.mm').write_text(server+once(main,'        // SHORTLIST',shortlist))
+# Observe the production rejection call without changing token selection.
+requests=(root/'tests/paged_requests.mm').read_text()
+server=once(server,'struct GenStats {',
+    'thread_local unsigned packed_odd=0;\nstruct GenStats {')
+reject='eng.rollback_r2_tail(verify_base + uint32_t(accepted), (pos & 1u) != 0u);'
+server=once(server,reject,reject+'\n                            packed_odd += (verify_base != 0 && (pos & 1u));')
+(dest/'requests.mm').write_text(server+once(requests,'        // SHORTLIST',shortlist))

@@ -150,6 +150,10 @@ for driver in ('tree', 'measure'):
         # row has no partial-pair storage, so touching it fails the test.
         body, n = re.subn(r'\[([^\n;]+?) contents\]', r'\1.data()', engine[a:b])
         self.assertEqual(n, 4)
+        # Include the server's actual rejection call. The first caller's
+        # logical row zero follows the second caller's rows in the buffer.
+        server = (here.parent/'src/server.mm').read_text()
+        rollback, = re.findall(r'eng\.rollback_r2_tail\([^;]+\);', server)
         harness = r'''
 #include <array>
 #include <cassert>
@@ -168,6 +172,9 @@ struct DS41Engine {
     void rollback_r2_tail(uint32_t,bool);
 };
 ''' + body + r'''
+static void reject(DS41Engine& eng, unsigned verify_base, int accepted, unsigned pos) {
+    ''' + rollback + r'''
+}
 int main() {
     DS41Engine e;
     e.layers[2] = {true,1};
@@ -190,6 +197,19 @@ int main() {
             for(unsigned k=0;k<512;k++) {
                 assert(c.comp_kv_st.values[k]==float(1+row*512+k));
                 assert(c.comp_sc_st.values[k]==-float(1+row*512+k));
+            }
+        }
+        for (unsigned base=0;base<12;++base) {
+            for (unsigned accepted=0;accepted+base<12;++accepted) {
+                c.comp_kv_st.values.fill(-42);
+                c.comp_sc_st.values.fill(42);
+                reject(e,base,accepted,8);
+                assert(c.comp_kv_st.values[0]==-42 && c.comp_sc_st.values[0]==42);
+                reject(e,base,accepted,9);
+                for (unsigned k=0;k<512;++k) {
+                    const float want=float(1+(base+accepted)*512+k);
+                    assert(c.comp_kv_st.values[k]==want && c.comp_sc_st.values[k]==-want);
+                }
             }
         }
     }

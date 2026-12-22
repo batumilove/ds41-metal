@@ -61,7 +61,21 @@ python3 -B tests/partition/summarize.py "$trial/partition.log"
 the same runtime APIs as the server without loading the model or submitting
 any Metal commands.
 
-The production binary accepts `--dual-decode` to allocate the second-lane buffers used by the exact paired target primitive. The flag is preparation only. The HTTP scheduler still reports `dual_scheduler=serial` and does not pair live requests. The duplex verifier is the qualification path for this primitive.
+The server accepts `--dual-decode` to enable two-lane target verification.
+`dual_scheduler=paired-compatible` at startup confirms the buffers are
+available. Require an increase in `dual_paired` on `/v1/capacity` to prove
+the HTTP scheduler actually paired work. Serial fallback may still occur
+with a tree, a copy proposal, an incompatible request or a combined width
+over twelve. Each lane's odd compressed KV tail uses its own packed row
+offset when a proposal is rejected.
+
+Run `make test-dual-scheduler` for CPU checks of consecutive pairs,
+prefill switches, explicit declines, early exits and admission order.
+`python3 -B tests/test_verifiers.py` exercises the server rejection call
+against distinguishable rows at every legal base and accepted count.
+The [paged expert guide](../docs/paged-experts.md) covers the separate
+resident comparison, the paged request probe and the two cold API starts.
+The launcher fixture uses only a temporary synthetic loopback listener.
 
 The 40-layer variants and the 21-layer prefix producer require an exclusive
 window. The operations runner

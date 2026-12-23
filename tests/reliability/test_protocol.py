@@ -149,11 +149,12 @@ class Protocol(unittest.TestCase):
   value=json.loads(run('token-stream',block(param('text','hello')),35))
   self.assertEqual(value['error_code'],'');self.assertEqual(value['finish_reason'],'length');self.assertEqual(value['calls'],[])
  def test_error_transport_contract(self):
-  for code in ['generation_loop','invalid_utf8','inference_tool_protocol_error']:
+  for code in ['generation_loop','invalid_utf8','inference_tool_protocol_error','paired_verification_failed']:
    sse=run('error-sse',code)
    rows=[line[6:] for line in sse.splitlines() if line.startswith('data: ')]
    self.assertEqual(len(rows),2);self.assertEqual(rows[1],'[DONE]')
-   error=json.loads(rows[0])['error'];self.assertEqual(error['code'],code);self.assertEqual(error['type'],'invalid_model_output')
+   error=json.loads(rows[0])['error'];self.assertEqual(error['code'],code)
+   self.assertEqual(error['type'],'server_error' if code=='paired_verification_failed' else 'invalid_model_output')
    self.assertNotIn('choices',sse)
    raw=run('error-http',code);head,body=raw.split('\r\n\r\n',1)
    self.assertTrue(head.startswith('HTTP/1.1 502'));self.assertEqual(json.loads(body)['error'],error)

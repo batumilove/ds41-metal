@@ -155,7 +155,7 @@ static Result generate(DS41Engine& e,const std::array<Tokens,2>& inputs,
             Token batch[12];
             std::copy_n(a.verify.data(),a.width,batch);
             std::copy_n(b.verify.data(),b.width,batch+a.width);
-            e.paired(batch,a.width+b.width,a.pos,a.width,b.pos,nullptr);
+            if (e.paired(batch,a.width+b.width,a.pos,a.width,b.pos,nullptr) < 0) std::abort();
             assert(!e.short113 && !e.scoresIndexed);
             a.commit(e,0,eos,details);
             flip();

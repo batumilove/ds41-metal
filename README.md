@@ -1,7 +1,7 @@
 # ds41-metal
 
-> **Fork development branch.** The deployed reference is `d54dd7f`
-> (candidate375d). Later commits require separate qualification. See
+> **Fork development branch.** The December 20, 2026 reference build was
+> `d54dd7f` (candidate375d). Later commits require separate qualification. See
 > [PROVENANCE.md](PROVENANCE.md) for the build hash and evidence.
 
 This C, ARM64, Objective-C++ and Metal 4 server runs `DeepSeek-V4.1-Flash`
@@ -13,14 +13,13 @@ M3 Ultra. Serving uses no Python runtime.
 There is one physical inference slot. A request releases it when the reply
 finishes, including a tool call. The client runs the tool. Its follow-up
 enters as another request and can reuse an exact cached prefix. No slot is
-reserved between calls. The deployed reference serializes whole requests.
+reserved between calls.
 
-The engine also contains an opt-in, exact two-stream target primitive. Start the binary with `--dual-decode` to allocate its second-lane work buffers and expose `dual_primitive=1` in the ready log when allocation succeeds. The HTTP scheduler remains serial until request-level rendezvous, sampler ownership, rollback and cancellation handling are qualified. This flag does not change live scheduling or output behavior.
-
-The candidate can give a second text request its first turn after two
-seconds of active work. With two requests running, each takes a turn of
-roughly four seconds. Handoffs occur only at a safe boundary, so a turn
-can run longer. Text prompt chunks with at least 4,096 rows have an
+By default, the server time-slices two resident sequences. A second
+text request can start after two seconds of active work. Once both
+requests are running, each takes a turn of roughly four seconds.
+Handoffs occur only at a safe boundary, so a turn can run longer.
+Text prompt chunks with at least 4,096 rows have an
 extra boundary before layer 8. The request log records these switches in
 `encoder_yields`, a subset of `yields`.
 The first request keeps its state during the pause. Chat Completions
@@ -29,6 +28,43 @@ request or chat that must retrieve a remote image can yield to such a
 chat but cannot join as the second request. Image requests can switch
 only after image encoding, between prompt chunks or generation steps.
 `--no-prefill-yield` turns off both prefill and decode switching.
+
+### Opt-in two-stream batching
+
+`--dual-decode` lets two compatible Chat Completions requests share a
+target verification pass on one loaded model. Each keeps its own KV
+cache, draft history, sampler, tool schema, output stream and stop rules.
+The ready line reports `dual_primitive=1` when the scratch buffers exist
+and `dual_scheduler=paired-compatible` when pairing is enabled. Omit
+`--dual-decode` for ordinary time slicing. Disabling MTP or yielding also
+disables pairing.
+
+A single decoder never waits for a partner. At a decode boundary it can
+admit the next compatible chat immediately, respecting queue priority
+and aging. After both prompts are ready, the engine combines straight
+neural proposals when their total width is at most 12 rows. Tool names,
+arguments and seeds can differ. Sampling settings, thinking mode and
+draft profiles must match. Images, Responses requests, copy-only or
+schema-only steps, tree branches, single-token steps and oversize pairs
+use regular verification. Either request can finish or disconnect first.
+
+The `dual_paired` and `dual_declined` counters in `GET /v1/capacity` count
+shared passes and unmatched offers. Each successful batch counts once
+for both streams. An unsupported batch shape uses separate verification.
+Missing history or a failed shared GPU command ends both affected requests
+with `paired_verification_failed` to keep incomplete caches out of later steps.
+
+For eligible chats, a full streaming socket can hold up to 256 KiB of
+unsent events per request. The server cancels that stream if the buffer
+would overflow or writes keep making no progress for five seconds.
+The engine is free for other work during final delivery of SSE or JSON.
+`finishing` counts those responses until delivery succeeds or fails.
+If a client disconnects during final delivery, the server increments
+`cancelled` and logs a `[delivery]` entry with the request ID.
+When draining traffic, wait for `active`, `paused`, `queued` and `finishing`
+to reach zero.
+
+### Queue and admission
 
 Streaming requests and chats with at most four output tokens have priority
 until the oldest queued request has waited 12 seconds. That rule chooses
@@ -49,7 +85,8 @@ the next eligible request. It cannot evict two resident sequences.
 ## Prefix KV disk tiers
 
 Disk tiers are off by default. Assign private directories with
-`--kv-warm-dir` and `--kv-cold-dir`. Production uses a 2 GiB warm cap,
+`--kv-warm-dir` and `--kv-cold-dir`. The December 20 reference used a
+2 GiB warm cap,
 1,500,000 MiB cold cap, 900 seconds to cool and `--kv-cold-direct-mb 64`.
 Snapshots at or above that threshold go directly to cold storage when it
 is available. They stay there on a hit. Files contain request state and
@@ -66,15 +103,17 @@ or make concurrently modifying the cache from another process safe.
 ## Offline checks
 
 ```sh
-make test-queue
+make test-queue test-dual-scheduler test-dual-generation
 make test-disk test-sequences test-metal
 python3 -B tests/test_verifiers.py
+python3 -B -m unittest discover -s tests/two_stream -p test_http_pair.py
 make prefill-verifier slice-verifier dual-verifier duplex-verifier
 ```
 
-Building the verifiers does not load weights. See the
-[test guide](tests/VERIFIERS.md) before running a GPU test. The shared
-two-stream verifier is experimental and is excluded from the HTTP server.
+These commands do not load weights. The generation test drives the real
+HTTP handler over private socket pairs with scripted model scores.
+See the [test guide](tests/VERIFIERS.md) for the separate full-model
+correctness and performance checks required before deployment.
 
 ![BugBunny.ai V15 Benchmark Card](docs/benchmark_card.png)
 

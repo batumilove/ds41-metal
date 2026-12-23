@@ -1,10 +1,38 @@
 # Engine verifier guide
 
 Build from the repository root on Apple Silicon with the Metal 4 SDK.
-Use an isolated machine or an approved maintenance period with memory
-headroom. A four-layer probe still pins tens of gigabytes. All probes use
-synthetic sequences, the local model directory and the normal shader path.
-They neither listen on a port nor use the production disk tiers.
+
+## Offline checks without model weights
+
+`make test-dual-scheduler` runs the CPU scheduler under AddressSanitizer
+and UndefinedBehaviorSanitizer. It checks immediate solo progress, 200
+consecutive pairs, queue priority, width and memory declines, cancellation,
+errors and slot reuse with a backlog. A watchdog bounds the handoff tests.
+
+`make test-dual-generation` uses small local Metal buffers, scripted target
+scores and a byte tokenizer. It exercises the serving loop, target sampler,
+sequence exchange, compressed-cache rollback, prefix snapshots and DSML
+tool calls at 65,536 and 200,000 synthetic token positions. Greedy and
+seeded runs must reproduce serial text and arguments. A changed final
+input token exercises warm follow-ups. Exact replays can use only cached
+predictions and legitimately produce zero paired steps.
+
+The same test runs the server's HTTP handler over local socket pairs
+with two SSE clients, a mix of SSE and JSON, and batching disabled.
+It half-closes either stream during verification and checks that the
+surviving client finishes. A JSON client that half-closes its request
+must still receive its reply. A shared failure after both histories
+change must produce an SSE error and HTTP 502 for JSON, release both
+sequences and allow fresh requests to succeed. The slow-reader cases use
+small socket buffers and withhold reads from one stream until its peer
+finishes. The inference slot must be free at that point.
+The slow stream must then deliver the same seeded deltas in order, or
+count a late disconnect once. The transport test also forces partial
+writes, a buffer overflow, recovery after a pause in reading and a
+simulated timeout. It checks that the admission callback cannot send
+bytes while holding the queue lock.
+No port is opened.
+The simulated timings do not measure model performance.
 
 `make test-queue` is CPU-only and requires no model files. It checks
 single-owner access, ordered streaming starts, priority aging, cancellation,
@@ -27,14 +55,22 @@ directory. Never point tests at serving directories or the live cold volume.
 ```sh
 make prefill-verifier slice-verifier dual-verifier duplex-verifier partition-verifier
 make test-partition-frame
-make test-queue
+make test-queue test-dual-scheduler test-dual-generation
 make test-metal
 python3 -B tests/test_verifiers.py
+python3 -B -m unittest discover -s tests/two_stream -p test_http_pair.py
 ```
 
 Python unit-test discovery stays offline. Run `tests/test_api.py` as a
 script only against a dedicated server configured for those end-to-end
 tests. That script expects authentication and vision support.
+
+## Model-backed verification
+
+Use an isolated machine or an approved maintenance period with enough
+memory. A four-layer probe still pins tens of gigabytes. The standalone
+drivers use synthetic sequences, the local model directory and the normal
+shader path. They neither listen on a port nor use production disk tiers.
 
 Use a fresh private directory to capture each trial. The following examples
 assume `WEIGHTS` points to the prepared model directory including
@@ -61,13 +97,45 @@ python3 -B tests/partition/summarize.py "$trial/partition.log"
 the same runtime APIs as the server without loading the model or submitting
 any Metal commands.
 
-The production binary accepts `--dual-decode` to allocate the second-lane buffers used by the exact paired target primitive. The flag is preparation only. The HTTP scheduler still reports `dual_scheduler=serial` and does not pair live requests. The duplex verifier is the qualification path for this primitive.
+For a server candidate, confirm `dual_scheduler=paired-compatible` with
+`--dual-decode` and `dual_scheduler=serial` without it. The dual and duplex
+drivers check the target primitive. The HTTP path also needs separate
+qualification with concurrent tool-declaring chats, independent seeds,
+long contexts, interrupted clients and a serial control. Check differences
+in `dual_paired` over the concurrent interval, exact outputs, queue wait,
+first token time and aggregate completion tokens per wall second. Avoid
+drawing a speed conclusion from an exact replay that used cached proposals.
 
 The 40-layer variants and the 21-layer prefix producer require an exclusive
 window. The operations runner
 sets `EXCLUSIVE_DUAL_TEST` only after checking that the production service
 has stopped. Keep assertions enabled in Python and C++. Never treat an
 incomplete log or successful build as a passing comparison.
+
+### Optional two-client HTTP check
+
+Only in a separately approved model window, use a dedicated, otherwise
+idle candidate listening on IPv4 loopback with `--dual-decode`. The
+following example assumes test port 18099 and a 262,144-token limit.
+If authentication is enabled, supply `HTTP_PAIR_API_KEY` through the
+existing protected environment. Keep production listeners out of this test.
+
+```sh
+python3 -B tests/two_stream/http_pair.py --port 18099 --pairs 2
+python3 -B tests/two_stream/http_pair.py --port 18099 --padding-words 65000 199000
+```
+
+The client uses fresh prompts, distinct seeds and different synthetic
+tools. It executes no tool. Each concurrent trial must produce two complete
+SSE streams, the expected calls, matching arguments and a positive
+`dual_paired` delta. Separate serial replays must match content, reasoning
+and token counts. The padding option counts words. Check the reported
+prompt token counts for actual context lengths. Aggregate rate divides
+both completions by the concurrent wall time including prefill. Replays
+can hit cached predictions. Measure any speedup against a separate
+fresh-prompt run with ordinary scheduling under matched conditions.
+
+### What each model-backed probe covers
 
 | Probe | Comparison | Scope |
 | --- | --- | --- |

@@ -315,7 +315,7 @@ static Result generate(DS41Engine& e,const std::array<Tokens,2>& inputs,
             std::copy_n(a.verify.data(),a.width,batch);
             std::copy_n(b.verify.data(),b.width,batch+a.width);
             const unsigned trunks[2]={a.trunk,b.trunk},depths[2]={a.depth,b.depth};
-            e.paired(batch,a.width+b.width,a.pos,a.width,b.pos,nullptr,trunks,depths);
+            if (e.paired(batch,a.width+b.width,a.pos,a.width,b.pos,nullptr,trunks,depths) < 0) std::abort();
             assert(!e.short113 && !e.scoresIndexed);
             a.commit(e,0,eos,details);
             flip();

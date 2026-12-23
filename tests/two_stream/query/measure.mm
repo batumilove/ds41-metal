@@ -63,7 +63,7 @@ static void run(DS41Engine& e,const Input& input,Shape start,std::vector<Step>& 
             assert(w[0]+w[1]<=12);
             std::copy_n(a,w[0],tokens);
             std::copy_n(b,w[1],tokens+w[0]);
-            e.paired(tokens,w[0]+w[1],start[0],w[0],start[1],&ms,w.data(),depth);
+            if (e.paired(tokens,w[0]+w[1],start[0],w[0],start[1],&ms,w.data(),depth) < 0) std::abort();
             j.gpu[mode]=e.probe_gpu_ms;
             j.wall[mode]=ms;
             j.observe(e,w[0]+w[1],0,false);

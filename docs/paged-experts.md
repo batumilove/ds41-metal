@@ -87,8 +87,23 @@ loaded on a synthetic four-layer stack. `expert-requests` runs the server's requ
 loop with two threads. It uses straight proposals and fixed seeds to test
 repeated pairing, prefill handoffs, unequal lengths and rejected drafts at
 odd positions. Compare the complete token streams and inspect the final
-VERIFIED lines. For the real 40-layer comparisons, reserve a private
-machine or an exclusive window. Both full tests use twelve banks.
+VERIFIED lines.
+
+The four-layer request test feeds the real vocabulary head from a
+truncated stack. For checkpoint 1214 its first fixed-seed request
+(mode 0, lane 0) reaches invalid UTF-8 on token 17. A separate Foundation
+decoder must confirm the invalid bytes, and both serial and paired runs
+must return the same token IDs, `invalid_utf8` and finish reason `error`.
+The gate must record two errors in that mode while the other lane
+completes normally. All three other four-layer cases must reach their
+token caps successfully. The 40-layer run requires valid text and zero
+errors in both modes. Treat every other error, differing termination
+point, missing paired step or missing rollback as a failed check. Keep
+the aggregate `[request-check]` lines for diagnosis. Do not change the
+server's output validation to make a synthetic test pass.
+
+For the real 40-layer comparisons, reserve a private machine or an
+exclusive window. Both full tests use twelve banks.
 
 ```sh
 EXCLUSIVE_DUAL_TEST=1 ./build/expert-lanes "$weights" --full

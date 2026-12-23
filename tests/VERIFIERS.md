@@ -82,7 +82,13 @@ before sampling. The lane probe checks both error codes on fresh lanes.
 against distinguishable rows at every legal base and accepted count.
 The [paged expert guide](../docs/paged-experts.md) covers the separate
 resident comparison, the paged request probe and the cold API comparisons
-with and without tools.
+with and without tools. For checkpoint 1214, the four-layer request
+probe verifies one deliberately retained rejection in each schedule.
+An independent decoder must reject the same bytes at token 17 in mode
+0, lane 0. The other three cases must reach their token limits, giving
+79 matched token IDs across both modes. An error in the 40-layer
+probe always fails verification. Require the final `VERIFIED requests`
+record and exit status zero after comparing both schedules.
 The launcher fixture uses only a temporary synthetic loopback listener.
 
 The 40-layer variants and the 21-layer prefix producer require an exclusive

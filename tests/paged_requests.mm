@@ -12,7 +12,7 @@ using namespace std::chrono_literals;
 using Gate=ds41::RequestGate;
 struct Reply {
     std::vector<int32_t> tokens;
-    std::string finish;
+    std::string finish, error;
     unsigned packed_odd;
 };
 
@@ -74,11 +74,41 @@ int main(int argc,char** argv) {
                     auto r=run_generate(eng,tok,prompts[lane],req.max_tokens,req.temperature,
                         req.top_p,true,false,false,{},nullptr,nullptr,nullptr,&req,&guard,
                         concurrent?&coord:nullptr);
-                    assert(!r.cancelled && !r.cached_tokens && r.error_code.empty());
+                    // Four layers feeding the real head can propose arbitrary
+                    // byte fragments. Check them with an independent decoder.
+                    std::string raw;
+                    for (auto id : observed) {
+                        assert(id >= 0 && uint32_t(id) < tok.vocab_size);
+                        if (id != tok.think_start_id && id != tok.think_end_id)
+                            raw += tok.decode_token(id);
+                    }
+                    const bool valid = [[NSString alloc] initWithBytes:raw.data()
+                        length:raw.size() encoding:NSUTF8StringEncoding] != nil;
+                    if (r.cancelled || r.cached_tokens || !r.error_code.empty() || !valid) {
+                        // Report only control fields, never token IDs or text.
+                        std::fprintf(stderr,
+                            "[request-check] layers=%d mode=%d lane=%d concurrent=%d paired=%llu "
+                            "finish=%s code=%s cancelled=%d cached=%d count=%d observed=%zu utf8=%d\n",
+                            cfg.num_layers,mode,lane,int(concurrent),(unsigned long long)coord.paired_count(),
+                            r.finish_reason.c_str(),r.error_code.c_str(),int(r.cancelled),r.cached_tokens,
+                            r.completion_tokens,observed.size(),int(valid));
+                    }
+                    assert(!r.cancelled && !r.cached_tokens);
+                    // Only this fixed-seed truncated stack reaches an invalid
+                    // byte sequence. Require the precise rejection in both
+                    // schedules, with no exception for a real 40-layer run.
+                    if (!full && mode==0 && lane==0) {
+                        assert(!valid && observed.size()==17);
+                        assert(r.error_code=="invalid_utf8" && r.finish_reason=="error");
+                    } else {
+                        assert(valid && r.error_code.empty());
+                        assert(r.finish_reason=="stop" || r.finish_reason=="length");
+                        if (!full) assert(r.finish_reason=="length" && r.completion_tokens==req.max_tokens);
+                    }
                     assert(size_t(r.completion_tokens)==observed.size() && !observed.empty());
                     assert(r.pause_s==guard.ticket.paused_s && r.decode_pause_s>=0);
-                    guard.result=Gate::Result::Done;
-                    return {observed,r.finish_reason,packed_odd};
+                    guard.result=r.error_code.empty()?Gate::Result::Done:Gate::Result::Error;
+                    return {observed,r.finish_reason,r.error_code,packed_odd};
                 }
             };
             const Reply serial[2]={request(0,false),request(1,false)};
@@ -93,7 +123,8 @@ int main(int argc,char** argv) {
             a.join();
             b.join();
             for(int j=0;j<2;++j) {
-                assert(serial[j].finish==paired[j].finish && serial[j].tokens==paired[j].tokens);
+                assert(serial[j].finish==paired[j].finish && serial[j].error==paired[j].error &&
+                       serial[j].tokens==paired[j].tokens);
                 tested+=unsigned(paired[j].tokens.size());
                 rollback_count+=paired[j].packed_odd;
             }
@@ -102,7 +133,10 @@ int main(int argc,char** argv) {
                 mode,(unsigned long long)coord.paired_count(),(unsigned long long)coord.declined_count(),
                 paired[0].tokens.size(),paired[1].tokens.size(),paired[0].packed_odd,paired[1].packed_odd);
             std::fflush(stdout);
-            assert(state.finished==4 && !state.active && !state.queued && !state.paused);
+            const unsigned expected_errors=(!full && mode==0)?2:0;
+            assert(state.finished==4-expected_errors && state.errors==expected_errors);
+            assert(!state.active && !state.queued && !state.paused && !state.finishing &&
+                   !state.cancelled && !state.refused);
             assert(coord.paired_count()>1);
         }
         assert(rollback_count>0);

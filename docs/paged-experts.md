@@ -146,8 +146,10 @@ The separate `--verify-tools` comparison uses two new cold starts for
 different tool schemas. It checks the exact function names and arguments,
 token counts, reply text and finish reasons across both schedules. Only
 generated call IDs may differ. The model proposes calls without executing
-them. Both checks require a positive joint-step count and wait through final
-response delivery, including the `finishing` counter.
+them. The ordinary text pair requires a positive joint-step count. Tool-schema
+drafts may consume a step as a copy proposal, so the tool comparison records
+the joint-step count without requiring it to be positive. Both checks wait
+through final response delivery, including the finishing counter.
 
 The foreground command prints the local API base and a temporary
 `key_file` path. Configure the local client with model `deepseek-1214` and

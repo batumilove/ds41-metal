@@ -287,8 +287,13 @@ def verify_session(weights, port, folder, paired, tool_pair=False):
         report("capacity", paired=paired, **snapshot)
         require(snapshot["completed"] == (2 if paired or tool_pair else 4) and
                 not any(snapshot[k] for k in ("errors","cancelled","refused")), "Bad final counters")
-        require(snapshot["dual_paired"] > 0 if paired else snapshot["dual_paired"] == 0,
-                "Incorrect pairing counters")
+        # Ordinary text pairs require a joint target step. Tool-schema drafts
+        # may consume a step as a copy proposal, so pairing is informational
+        # for the tool comparison and is not a correctness requirement.
+        if paired and not tool_pair:
+            require(snapshot["dual_paired"] > 0, "Missing paired target step")
+        elif not paired:
+            require(snapshot["dual_paired"] == 0, "Unexpected serial pair")
         return [(r["content"], r["finish"], r["n"], r["usage"]["prompt_tokens"], action)
                 for r, action in zip(results, actions)]
 

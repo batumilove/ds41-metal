@@ -6129,7 +6129,14 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                     wait_engram_prefetch();
                     return -1;
                 }
-                if (encoder_checkpoint() && (cur_h!=b_h || cur_pre!=b_pre || mtl.ordered))
+                const bool yielded = encoder_checkpoint();
+                if (gpu_context_failed) {
+                    failed113 = true;
+                    mtl.ordered = false;
+                    wait_engram_prefetch();
+                    return -1;
+                }
+                if (yielded && (cur_h!=b_h || cur_pre!=b_pre || mtl.ordered))
                     std::abort();
                 cb = [mtl.queue commandBuffer];
                 enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];

@@ -777,6 +777,7 @@ bool DS41Engine::init(const EngineConfig& config) {
         std::fprintf(stderr, "Failed to init Engram hasher\n");
         return false;
     }
+    engram.preallocate_scratch(cfg.max_chunk);
 
     mtl.prewarm_all_psos();
 
@@ -5063,6 +5064,37 @@ bool DS41Engine::init(const EngineConfig& config) {
     return true;
 }
 
+void DS41Engine::engram_fetch_signal(uint32_t layer_slot, uint32_t start_pos, uint32_t M,
+                                     uint16_t* dst, id<MTLSharedEvent> ev, uint64_t ev_val,
+                                     bool is_tree, uint32_t trunk_len, int32_t lt0, int32_t lt1,
+                                     uint32_t n_alt, uint32_t leaf_depth,
+                                     std::chrono::steady_clock::time_point dispatched) {
+    uint64_t unique_rows = 0;
+    if (is_tree) {
+        int32_t lts[2] = {lt0, lt1};
+        engram.fetch_engram_tree_bf16(layer_slot, start_pos, trunk_len, lts, n_alt, dst, leaf_depth, &unique_rows);
+    } else {
+        engram.fetch_engram_bf16(layer_slot, start_pos, M, dst, &unique_rows);
+    }
+    ev.signaledValue = ev_val;
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - dispatched).count();
+    std::fprintf(stderr, "[engram] layer=%u M=%u start_pos=%u unique=%llu us=%lld ev=%llu\n",
+                 layer_slot == 0u ? 1u : 14u, M, start_pos,
+                 (unsigned long long)unique_rows, (long long)us, (unsigned long long)ev_val);
+}
+
+bool DS41Engine::check_cb_done(id<MTLCommandBuffer> cb, const char* what) {
+    if (!cb || cb.status == MTLCommandBufferStatusCompleted) return true;
+    const char* desc = cb.error ? cb.error.localizedDescription.UTF8String : nullptr;
+    std::fprintf(stderr, "[metal] %s failed (status %ld): %s\n",
+                 what, (long)cb.status, desc ? desc : "unknown error");
+    gpu_context_failed = true;
+    failed113 = true;
+    mtl.ordered = false;
+    return false;
+}
+
 void DS41Engine::wait_engram_prefetch() {
     if (eng_prefetch_grp) {
         dispatch_group_wait(eng_prefetch_grp, DISPATCH_TIME_FOREVER);
@@ -5896,6 +5928,11 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
         auto t0 = std::chrono::steady_clock::now();
         // All target verification and one-token decode passes must use
         // these reductions. Prefill and DSpark retain their own paths.
+        if (gpu_context_failed) {
+            failed113 = true;
+            mtl.ordered = false;
+            return -1;
+        }
         mtl.ordered=(return_all_logits || gpu_ms_out!=nullptr) && M<=12;
         const bool is_tree = (trunk_len >= 2u && trunk_len < M && (M - trunk_len) <= 2u && M <= 12u && leaf_depth>0 && leaf_depth<trunk_len);
         const uint32_t eff_trunk = is_tree ? trunk_len : M;
@@ -5911,6 +5948,7 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
         bool overlap_l14 = (cfg.num_layers > 14);
         dispatch_group_t eng_grp = nullptr;
         uint64_t l1_ev = 0, l14_ev = 0;
+        dispatch_queue_t eng_q = engram.feeder_queue();
 
         if (M >= 16u && (overlap_l1 || overlap_l14)) {
             bool prefetch_hit = (eng_prefetch_M == M && eng_prefetch_start == start_pos);
@@ -5937,12 +5975,13 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                     uint16_t* nd0 = (uint16_t*)[b_eng_next[0] contents];
                     uint16_t* nd1 = (uint16_t*)[b_eng_next[1] contents];
                     id<MTLSharedEvent> nev0 = eng_next_ev[0], nev1 = eng_next_ev[1];
-                    const EngramHasher* eh = &engram;
+                    const auto dispatched = std::chrono::steady_clock::now();
+                    DS41Engine* self = this;
                     dispatch_group_t prev_grp = eng_grp;
-                    dispatch_group_async(eng_prefetch_grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    dispatch_group_async(eng_prefetch_grp, eng_q, ^{
                         if (prev_grp) dispatch_group_wait(prev_grp, DISPATCH_TIME_FOREVER);
-                        if (overlap_l1)  { eh->fetch_engram_bf16(0, prefetch_start, prefetch_M, nd0); nev0.signaledValue = nl1; }
-                        if (overlap_l14) { eh->fetch_engram_bf16(1, prefetch_start, prefetch_M, nd1); nev1.signaledValue = nl14; }
+                        if (overlap_l1)  self->engram_fetch_signal(0, prefetch_start, prefetch_M, nd0, nev0, nl1, false, 0, 0, 0, 0, 1, dispatched);
+                        if (overlap_l14) self->engram_fetch_signal(1, prefetch_start, prefetch_M, nd1, nev1, nl14, false, 0, 0, 0, 0, 1, dispatched);
                     });
                 }
             } else {
@@ -5954,7 +5993,6 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                 uint16_t* dst0 = (uint16_t*)[b_eng_in[0] contents];
                 uint16_t* dst1 = (uint16_t*)[b_eng_in[1] contents];
                 id<MTLSharedEvent> ev0 = eng_event[0], ev1 = eng_event[1];
-                const EngramHasher* eh = &engram;
 
                 if (prefetch_M > 0u) {
                     eng_prefetch_grp = dispatch_group_create();
@@ -5965,17 +6003,21 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                     uint16_t* nd0 = (uint16_t*)[b_eng_next[0] contents];
                     uint16_t* nd1 = (uint16_t*)[b_eng_next[1] contents];
                     id<MTLSharedEvent> nev0 = eng_next_ev[0], nev1 = eng_next_ev[1];
-                    dispatch_group_async(eng_prefetch_grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                        if (overlap_l1)  { eh->fetch_engram_bf16(0, start_pos, M, dst0); ev0.signaledValue = l1_ev; }
-                        if (overlap_l14) { eh->fetch_engram_bf16(1, start_pos, M, dst1); ev1.signaledValue = l14_ev; }
-                        if (overlap_l1)  { eh->fetch_engram_bf16(0, prefetch_start, prefetch_M, nd0); nev0.signaledValue = nl1; }
-                        if (overlap_l14) { eh->fetch_engram_bf16(1, prefetch_start, prefetch_M, nd1); nev1.signaledValue = nl14; }
+                    const auto dispatched = std::chrono::steady_clock::now();
+                    DS41Engine* self = this;
+                    dispatch_group_async(eng_prefetch_grp, eng_q, ^{
+                        if (overlap_l1)  self->engram_fetch_signal(0, start_pos, M, dst0, ev0, l1_ev, false, 0, 0, 0, 0, 1, dispatched);
+                        if (overlap_l14) self->engram_fetch_signal(1, start_pos, M, dst1, ev1, l14_ev, false, 0, 0, 0, 0, 1, dispatched);
+                        if (overlap_l1)  self->engram_fetch_signal(0, prefetch_start, prefetch_M, nd0, nev0, nl1, false, 0, 0, 0, 0, 1, dispatched);
+                        if (overlap_l14) self->engram_fetch_signal(1, prefetch_start, prefetch_M, nd1, nev1, nl14, false, 0, 0, 0, 0, 1, dispatched);
                     });
                 } else {
                     eng_grp = dispatch_group_create();
-                    dispatch_group_async(eng_grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                        if (overlap_l1)  { eh->fetch_engram_bf16(0, start_pos, M, dst0); ev0.signaledValue = l1_ev; }
-                        if (overlap_l14) { eh->fetch_engram_bf16(1, start_pos, M, dst1); ev1.signaledValue = l14_ev; }
+                    const auto dispatched = std::chrono::steady_clock::now();
+                    DS41Engine* self = this;
+                    dispatch_group_async(eng_grp, eng_q, ^{
+                        if (overlap_l1)  self->engram_fetch_signal(0, start_pos, M, dst0, ev0, l1_ev, false, 0, 0, 0, 0, 1, dispatched);
+                        if (overlap_l14) self->engram_fetch_signal(1, start_pos, M, dst1, ev1, l14_ev, false, 0, 0, 0, 0, 1, dispatched);
                     });
                 }
             }
@@ -5988,31 +6030,21 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
             if (overlap_l1) {
                 l1_ev = ++eng_event_val[0];
                 uint16_t* dst0 = (uint16_t*)[b_eng_in[0] contents];
-                const EngramHasher* eh = &engram;
                 id<MTLSharedEvent> ev0 = eng_event[0];
-                dispatch_group_async(eng_grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    if (is_tree) {
-                        int32_t lts[2] = {lt0, lt1};
-                        eh->fetch_engram_tree_bf16(0, start_pos, trunk_len, lts, n_alt, dst0, leaf_depth);
-                    } else {
-                        eh->fetch_engram_bf16(0, start_pos, M, dst0);
-                    }
-                    ev0.signaledValue = l1_ev;
+                const auto dispatched = std::chrono::steady_clock::now();
+                DS41Engine* self = this;
+                dispatch_group_async(eng_grp, eng_q, ^{
+                    self->engram_fetch_signal(0, start_pos, M, dst0, ev0, l1_ev, is_tree, trunk_len, lt0, lt1, n_alt, leaf_depth, dispatched);
                 });
             }
             if (overlap_l14) {
                 l14_ev = ++eng_event_val[1];
                 uint16_t* dst1 = (uint16_t*)[b_eng_in[1] contents];
-                const EngramHasher* eh = &engram;
                 id<MTLSharedEvent> ev1 = eng_event[1];
-                dispatch_group_async(eng_grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    if (is_tree) {
-                        int32_t lts[2] = {lt0, lt1};
-                        eh->fetch_engram_tree_bf16(1, start_pos, trunk_len, lts, n_alt, dst1, leaf_depth);
-                    } else {
-                        eh->fetch_engram_bf16(1, start_pos, M, dst1);
-                    }
-                    ev1.signaledValue = l14_ev;
+                const auto dispatched = std::chrono::steady_clock::now();
+                DS41Engine* self = this;
+                dispatch_group_async(eng_grp, eng_q, ^{
+                    self->engram_fetch_signal(1, start_pos, M, dst1, ev1, l14_ev, is_tree, trunk_len, lt0, lt1, n_alt, leaf_depth, dispatched);
                 });
             }
         }
@@ -6093,7 +6125,7 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                 [enc endEncoding];
                 [cb commit]; [cb waitUntilCompleted];
                 if (eng_grp) dispatch_group_wait(eng_grp, DISPATCH_TIME_FOREVER);
-                if (cb.status!=MTLCommandBufferStatusCompleted) {
+                if (!check_cb_done(cb, "encoder checkpoint")) {
                     wait_engram_prefetch();
                     return -1;
                 }
@@ -6962,10 +6994,16 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
         [cb waitUntilCompleted];
         if (eng_grp) dispatch_group_wait(eng_grp, DISPATCH_TIME_FOREVER);
         if(short113 && cb.status!=MTLCommandBufferStatusCompleted){
+            gpu_context_failed=true;
             std::fprintf(stderr,"Metal interval search failed. %s\n",cb.error.localizedDescription.UTF8String);
             failed113=true;
             short113=0;
             mtl.ordered=false;
+            wait_engram_prefetch();
+            return -1;
+        }
+        if (!check_cb_done(cb, "Metal forward")) {
+            wait_engram_prefetch();
             return -1;
         }
         if(scoresIndexed && short113){
@@ -7519,6 +7557,7 @@ static bool extract_img_prefix_sigs(const std::vector<ImageSpanSig>* img_sigs, u
 
 void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len, bool mtp_seeded, bool pinned,
                                   const std::vector<ImageSpanSig>* img_sigs, bool disk_ok) {
+    if (gpu_context_failed) return;
     if (len == 0 || len > seq.size()) return;
     std::vector<ImageSpanSig> prefix_imgs;
     if (!extract_img_prefix_sigs(img_sigs, len, prefix_imgs)) return;
@@ -7567,7 +7606,10 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
             did_blit = true;
         }
         [blit endEncoding];
-        if (did_blit) { [cb commit]; [cb waitUntilCompleted]; }
+        if (did_blit) {
+            [cb commit]; [cb waitUntilCompleted];
+            if (!check_cb_done(cb, "snapshot blit")) return;
+        }
 
         snap.pinned = pinned;
     snap.disk_ok = disk_ok;
@@ -7665,6 +7707,7 @@ uint32_t DS41Engine::find_longest_common_prefix(const std::vector<int32_t>& prom
 uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids, bool& out_mtp_seeded, bool need_mtp,
                                          const std::vector<ImageSpanSig>* img_sigs) {
     out_mtp_seeded = false;
+    if (gpu_context_failed) return 0;
     int best_idx = -1;
     uint32_t best_len = 0;
     kv_disk_last = 0;
@@ -7762,7 +7805,10 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
             }
         }
         [blit endEncoding];
-        if (did_blit) { [cb commit]; [cb waitUntilCompleted]; }
+        if (did_blit) {
+            [cb commit]; [cb waitUntilCompleted];
+            if (!check_cb_done(cb, "restore blit")) return 0;
+        }
 
         live_tokens = snap.tokens;
         wait_engram_prefetch();

@@ -5,6 +5,7 @@
 #include "safetensors.hpp"
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
@@ -594,6 +595,22 @@ struct DS41Engine {
     bool layer_timing_ts = false;
     id<MTLCounterSet> layer_timing_ts_set = nil;
     uint32_t layer_timing_fwd = 0;
+    struct FloorTiming {
+        bool on = false;
+        uint64_t tokenize_us = 0, find_us = 0, read_us = 0, mtl_copy_us = 0, restore_us = 0,
+                 forward_us = 0, save_copy_us = 0, write_us = 0, evict_us = 0;
+        uint32_t restored = 0, saved = 0, spills = 0;
+        static uint64_t now_us() {
+            return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        }
+    };
+    FloorTiming floor;
+    void floor_reset() {
+        const bool on = floor.on;
+        floor = FloorTiming{};
+        floor.on = on;
+    }
     uint32_t kv_window_tokens = 0;
     std::mutex kv_disk_mu;
     std::mutex kv_disk_write_mu;

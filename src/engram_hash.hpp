@@ -81,6 +81,7 @@ struct EngramHasher {
     mutable size_t          scratch_cap  = 0;
     mutable dispatch_once_t feeder_once = 0;
     mutable dispatch_queue_t feeder_q = nullptr;
+    mutable dispatch_queue_t work_q = nullptr;
     inline static int feeder_key = 0;
 
     ~EngramHasher() {
@@ -107,10 +108,12 @@ struct EngramHasher {
     void ensure_feeder_queue() const {
         dispatch_once(&feeder_once, ^{
             dispatch_queue_t q = dispatch_queue_create("ds41.engram.feeder", DISPATCH_QUEUE_SERIAL);
+            dispatch_queue_t w = dispatch_queue_create("ds41.engram.work", DISPATCH_QUEUE_CONCURRENT);
             if (q) {
                 dispatch_queue_set_specific(q, &feeder_key, &feeder_key, nullptr);
-                feeder_q = q;
             }
+            feeder_q = q;
+            work_q = w;
         });
     }
 
@@ -121,6 +124,11 @@ struct EngramHasher {
     dispatch_queue_t feeder_queue() const {
         ensure_feeder_queue();
         return feeder_q;
+    }
+
+    dispatch_queue_t work_queue() const {
+        ensure_feeder_queue();
+        return work_q;
     }
 
     bool init(const std::string& bin_path, const SafetensorsRepo& repo) {
@@ -239,21 +247,28 @@ struct EngramHasher {
 
     void fetch_engram_bf16_raw(uint32_t layer_slot, uint32_t start_pos, uint32_t M, uint16_t* dst_bf16,
                                uint64_t* unique_out) const {
+        dispatch_queue_t q = work_queue();
         if (M >= 64u) {
-            // V14: Zero-heap C 3-pass LSD radix sort + serial sorted pread + AArch64 BFCVTN ASM dequant.
-            // Runs on the dedicated serial feeder, so scratch_* has a single writer.
+            // V14: Zero-heap C 3-pass LSD radix sort + 64-way sorted pread + AArch64 BFCVTN ASM dequant.
+            // Fan-outs use the private work queue inside one serial feeder block, so scratch_* has a single writer.
             size_t total = size_t(M) * n_hash_cols;
             ensure_scratch(total);
             ds41_eng_req_t* rp = scratch_reqs;
             ds41_eng_run_t* up = scratch_runs;
-            for (uint32_t m = 0; m < M; ++m) {
-                uint32_t pos = start_pos + m;
-                uint32_t base_idx = m * n_hash_cols;
-                for (uint32_t c = 0; c < n_hash_cols; ++c) {
-                    rp[base_idx + c].row     = compute_row(layer_slot, pos, c);
-                    rp[base_idx + c].out_idx = base_idx + c;
+            uint32_t hash_workers = 16u;
+            uint32_t m_per = (M + hash_workers - 1u) / hash_workers;
+            dispatch_apply(hash_workers, q, ^(size_t wid) {
+                uint32_t ms = uint32_t(wid * m_per);
+                uint32_t me = (ms + m_per < M) ? (ms + m_per) : M;
+                for (uint32_t m = ms; m < me; ++m) {
+                    uint32_t pos = start_pos + m;
+                    uint32_t base_idx = m * n_hash_cols;
+                    for (uint32_t c = 0; c < n_hash_cols; ++c) {
+                        rp[base_idx + c].row     = compute_row(layer_slot, pos, c);
+                        rp[base_idx + c].out_idx = base_idx + c;
+                    }
                 }
-            }
+            });
             arm64_engram_radix_sort(rp, scratch_tmp, total);
             size_t n_uniq = 0;
             for (size_t i = 0; i < total; ) {
@@ -266,31 +281,43 @@ struct EngramHasher {
                 ++n_uniq;
                 i = j;
             }
-            uint16_t tmp[256];
-            for (size_t u = 0; u < n_uniq; ++u) {
-                const ds41_eng_run_t run = up[u];
-                if (run.req_count == 1u) {
-                    dequant_row_bf16(layer_slot, run.row, dst_bf16 + size_t(rp[run.req_start].out_idx) * 256u);
-                } else {
-                    dequant_row_bf16(layer_slot, run.row, tmp);
-                    for (uint32_t k = 0; k < run.req_count; ++k) {
-                        std::memcpy(dst_bf16 + size_t(rp[run.req_start + k].out_idx) * 256u, tmp, 512u);
+            uint32_t n_workers = 64u;
+            size_t per = (n_uniq + n_workers - 1u) / n_workers;
+            dispatch_apply(n_workers, q, ^(size_t cid) {
+                size_t s = cid * per;
+                size_t e = (s + per < n_uniq) ? (s + per) : n_uniq;
+                uint16_t tmp[256];
+                for (size_t u = s; u < e; ++u) {
+                    const ds41_eng_run_t run = up[u];
+                    if (run.req_count == 1u) {
+                        dequant_row_bf16(layer_slot, run.row, dst_bf16 + size_t(rp[run.req_start].out_idx) * 256u);
+                    } else {
+                        dequant_row_bf16(layer_slot, run.row, tmp);
+                        for (uint32_t k = 0; k < run.req_count; ++k) {
+                            std::memcpy(dst_bf16 + size_t(rp[run.req_start + k].out_idx) * 256u, tmp, 512u);
+                        }
                     }
                 }
-            }
+            });
             if (unique_out) *unique_out = n_uniq;
         } else if (M >= 16u) {
-            for (uint32_t m = 0; m < M; ++m)
-                for (uint32_t c = 0; c < n_hash_cols; ++c)
-                    fetch_one_col(layer_slot, start_pos, m, c, dst_bf16);
+            uint32_t n_chunks = 24u;
+            uint32_t per = (M + n_chunks - 1u) / n_chunks;
+            dispatch_apply(n_chunks, q, ^(size_t cid) {
+                size_t s = cid * per;
+                size_t e = (s + per < M) ? (s + per) : size_t(M);
+                for (size_t m = s; m < e; ++m)
+                    for (uint32_t c = 0; c < n_hash_cols; ++c)
+                        fetch_one_col(layer_slot, start_pos, uint32_t(m), c, dst_bf16);
+            });
             if (unique_out) *unique_out = size_t(M) * n_hash_cols;
         } else {
             size_t total = size_t(M) * n_hash_cols;
-            for (size_t idx = 0; idx < total; ++idx) {
+            dispatch_apply(total, q, ^(size_t idx) {
                 uint32_t m = uint32_t(idx / n_hash_cols);
                 uint32_t c = uint32_t(idx % n_hash_cols);
                 fetch_one_col(layer_slot, start_pos, m, c, dst_bf16);
-            }
+            });
             if (unique_out) *unique_out = total;
         }
     }
@@ -322,36 +349,38 @@ struct EngramHasher {
                                     const int32_t* leaf_toks, uint32_t n_alt, uint16_t* dst_bf16,
                                     uint32_t leaf_depth, uint64_t* unique_out) const {
         uint32_t M = trunk_len + n_alt;
-        for (uint32_t m = 0; m < M; ++m) {
-            for (uint32_t c = 0; c < n_hash_cols; ++c) {
-                if (m < trunk_len) {
-                    fetch_one_col(layer_slot, start_pos, m, c, dst_bf16);
-                } else {
-                    const auto& ssd = ssd_layers[layer_slot];
-                    const int64_t* mult = multipliers.data() + layer_slot * max_ngram;
-                    const int64_t* prm  = primes.data() + layer_slot * n_hash_cols;
-                    const int64_t* off  = offsets.data() + layer_slot * n_hash_cols;
-                    int32_t raw_tid = leaf_toks[m - trunk_len];
-                    int32_t ct0 = (raw_tid >= 0 && raw_tid != 129264 && uint32_t(raw_tid) < vocab_size) ? token_map[raw_tid] : pad_id;
-                    uint32_t ng = 1u + (c / n_heads);
-                    int64_t rolling = int64_t(ct0) * mult[0];
-                    for (uint32_t sh = 1u; sh <= ng; ++sh) {
-                        int64_t tk = (start_pos + leaf_depth >= sh) ? int64_t(seq_cache[start_pos + leaf_depth - sh]) : int64_t(pad_id);
-                        rolling ^= (tk * mult[sh]);
-                    }
-                    int64_t p = prm[c];
-                    int64_t rem = rolling % p;
-                    if (rem < 0) rem += p;
-                    uint64_t row = uint64_t(rem + off[c]);
-                    if (row >= ssd.num_rows) row = 0ULL;
-                    const uint8_t* wr = (ssd.map_w + ssd.off_w) + row * 256ULL;
-                    const uint8_t* sr = (ssd.map_s + ssd.off_s) + row * 8ULL;
-                    uint16_t* dst = dst_bf16 + size_t(m) * (n_hash_cols * 256u) + size_t(c) * 256u;
-                    arm64_engram_dequant_256(wr, sr, fp8_lut, dst);
+        dispatch_queue_t q = work_queue();
+        size_t total = size_t(M) * n_hash_cols;
+        dispatch_apply(total, q, ^(size_t idx) {
+            uint32_t m = uint32_t(idx / n_hash_cols);
+            uint32_t c = uint32_t(idx % n_hash_cols);
+            if (m < trunk_len) {
+                fetch_one_col(layer_slot, start_pos, m, c, dst_bf16);
+            } else {
+                const auto& ssd = ssd_layers[layer_slot];
+                const int64_t* mult = multipliers.data() + layer_slot * max_ngram;
+                const int64_t* prm  = primes.data() + layer_slot * n_hash_cols;
+                const int64_t* off  = offsets.data() + layer_slot * n_hash_cols;
+                int32_t raw_tid = leaf_toks[m - trunk_len];
+                int32_t ct0 = (raw_tid >= 0 && raw_tid != 129264 && uint32_t(raw_tid) < vocab_size) ? token_map[raw_tid] : pad_id;
+                uint32_t ng = 1u + (c / n_heads);
+                int64_t rolling = int64_t(ct0) * mult[0];
+                for (uint32_t sh = 1u; sh <= ng; ++sh) {
+                    int64_t tk = (start_pos + leaf_depth >= sh) ? int64_t(seq_cache[start_pos + leaf_depth - sh]) : int64_t(pad_id);
+                    rolling ^= (tk * mult[sh]);
                 }
+                int64_t p = prm[c];
+                int64_t rem = rolling % p;
+                if (rem < 0) rem += p;
+                uint64_t row = uint64_t(rem + off[c]);
+                if (row >= ssd.num_rows) row = 0ULL;
+                const uint8_t* wr = (ssd.map_w + ssd.off_w) + row * 256ULL;
+                const uint8_t* sr = (ssd.map_s + ssd.off_s) + row * 8ULL;
+                uint16_t* dst = dst_bf16 + size_t(m) * (n_hash_cols * 256u) + size_t(c) * 256u;
+                arm64_engram_dequant_256(wr, sr, fp8_lut, dst);
             }
-        }
-        if (unique_out) *unique_out = size_t(M) * n_hash_cols;
+        });
+        if (unique_out) *unique_out = total;
     }
 
     void fetch_engram_tree_bf16(uint32_t layer_slot, uint32_t start_pos, uint32_t trunk_len,
@@ -377,27 +406,34 @@ struct EngramHasher {
                      (unsigned long long)unique_rows, (long long)us);
     }
 
-    // Fetch BOTH Engram layers (0=L1, 1=L14) serially on the feeder.
+    // Fetch BOTH Engram layers (0=L1, 1=L14) with one parallel fan-out on the private work queue.
     void fetch_engram_both_bf16_raw(uint32_t start_pos, uint32_t M, uint16_t* dst0, uint16_t* dst1,
                                     uint64_t* unique_out) const {
+        dispatch_queue_t q = work_queue();
         if (M >= 16u) {
+            uint32_t n_chunks = 24u;
             uint32_t total_toks = M * 2u;
-            for (uint32_t t = 0; t < total_toks; ++t) {
-                uint32_t ls = uint32_t(t >= M ? 1u : 0u);
-                uint32_t m  = uint32_t(t >= M ? (t - M) : t);
-                uint16_t* dst = (ls == 0u) ? dst0 : dst1;
-                for (uint32_t c = 0; c < n_hash_cols; ++c)
-                    fetch_one_col(ls, start_pos, m, c, dst);
-            }
+            uint32_t per = (total_toks + n_chunks - 1u) / n_chunks;
+            dispatch_apply(n_chunks, q, ^(size_t cid) {
+                size_t s = cid * per;
+                size_t e = (s + per < total_toks) ? (s + per) : size_t(total_toks);
+                for (size_t t = s; t < e; ++t) {
+                    uint32_t ls = uint32_t(t >= M ? 1u : 0u);
+                    uint32_t m  = uint32_t(t >= M ? (t - M) : t);
+                    uint16_t* dst = (ls == 0u) ? dst0 : dst1;
+                    for (uint32_t c = 0; c < n_hash_cols; ++c)
+                        fetch_one_col(ls, start_pos, m, c, dst);
+                }
+            });
         } else {
             size_t per_layer = size_t(M) * n_hash_cols;
-            for (size_t idx = 0; idx < per_layer * 2u; ++idx) {
+            dispatch_apply(per_layer * 2u, q, ^(size_t idx) {
                 uint32_t ls = (idx >= per_layer) ? 1u : 0u;
                 size_t rem  = (ls == 0u) ? idx : (idx - per_layer);
                 uint32_t m  = uint32_t(rem / n_hash_cols);
                 uint32_t c  = uint32_t(rem % n_hash_cols);
                 fetch_one_col(ls, start_pos, m, c, (ls == 0u) ? dst0 : dst1);
-            }
+            });
         }
         if (unique_out) *unique_out = size_t(M) * n_hash_cols;
     }

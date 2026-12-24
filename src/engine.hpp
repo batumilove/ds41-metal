@@ -3,6 +3,7 @@
 #include "metal_ctx.hpp"
 #include "vision.hpp"
 #include "safetensors.hpp"
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -435,6 +436,7 @@ struct DS41Engine {
         return scoresIndexed && slot<short113 ? static_cast<const ScoreIndex*>(scoreIndex.contents)+slot : nullptr;
     }
     bool failed113=false;
+    bool gpu_context_failed=false;
     bool restore113();
     id<MTLBuffer> map66=nil,input66=nil,raw66=nil,kv66=nil;
     uint32_t discarded66=0;
@@ -615,6 +617,12 @@ struct DS41Engine {
     // Returns argmax token for last position (M-1).
     // ced_mode: -1=auto (start_pos==0 && M>128), 0=none, 1=multi-chunk encoder only (skip L20..39), 2=final chunk tail128
     void wait_engram_prefetch();
+    void engram_fetch_signal(uint32_t layer_slot, uint32_t start_pos, uint32_t M,
+                             uint16_t* dst, id<MTLSharedEvent> ev, uint64_t ev_val,
+                             bool is_tree, uint32_t trunk_len, int32_t lt0, int32_t lt1,
+                             uint32_t n_alt, uint32_t leaf_depth,
+                             std::chrono::steady_clock::time_point dispatched);
+    bool check_cb_done(id<MTLCommandBuffer> cb, const char* what);
     void prepare_prompt_engram(const int32_t* token_ids, uint32_t count, uint32_t start_pos = 0);
 
     int32_t forward(const int32_t* token_ids, uint32_t M, uint32_t start_pos,

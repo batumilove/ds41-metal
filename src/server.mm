@@ -1545,6 +1545,10 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
         while (pos < seg_end) {
             if (stopped()) return st;
             if (offer_turn() && stopped()) return st;
+            if (eng.gpu_context_failed) {
+                mark_generation_error(st,"encoder_checkpoint_failed");
+                return st;
+            }
             uint32_t rem = seg_end - pos;
             uint32_t chunk = std::min<uint32_t>(rem, eng.cfg.max_chunk);
             // Avoid padding short text prefills to large grouped matrix tiles.
@@ -1595,6 +1599,10 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
         if (stopped()) return st;
         bool seed_mtp = (use_mtp && eng.has_mtp);
         next_tok = eng.forward(prompt_ids.data() + pos, total_prompt - pos, pos, false, seed_mtp, nullptr, false, 0, nullptr);
+        if (next_tok < 0) {
+            mark_generation_error(st,"encoder_checkpoint_failed");
+            return st;
+        }
         if (stopped()) return st;
         if (seed_mtp) mtp_kv_valid = true;
         pos = total_prompt;
@@ -1948,6 +1956,10 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
     while (keep_going && st.completion_tokens < max_tokens && pos + 14 < eng.cfg.max_seq_len) {
         if (stopped()) return st;
         if (offer_turn() && stopped()) return st;
+        if (eng.gpu_context_failed) {
+            mark_generation_error(st,"output_projection_failed");
+            return st;
+        }
         if (regime_reset_req) {
             // Soft-reset prose calibration when transitioning </think> -> answer/code!
             reset_cal(3.0f);
@@ -2425,8 +2437,9 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
                     eng.radius113=(!dyn_vocab && !greedy && temperature>1.e-4f &&
                         temperature<=.45f && top_p>0.f && top_p<1.f) ?
                         std::max(2.45f,22.125f*temperature):0.f;
-                    eng.forward(verify_in, M_ver, pos_before, true, seed_copy_mtp, &fwd_ms, greedy, -1, nullptr, 0, 0,
+                    const int32_t verify_ret = eng.forward(verify_in, M_ver, pos_before, true, seed_copy_mtp, &fwd_ms, greedy, -1, nullptr, 0, 0,
                                 (n_alt > 0 ? M_trunk : 0u), uint32_t(branch_index+1));
+                    if (verify_ret < 0) eng.failed113 = true;
                 }
                 eng.radius113=0.f;
                 if(eng.failed113){
@@ -2609,8 +2622,9 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
         eng.radius113=(!dyn_vocab && !greedy && temperature>1.e-4f &&
             temperature<=.45f && top_p>0.f && top_p<1.f) ?
             std::max(2.45f,22.125f*temperature):0.f;
-        next_tok = eng.forward(&next_tok, 1, pos_before, false, (use_mtp && eng.has_mtp), &m1_ms, greedy);
+        const int32_t decode_ret = eng.forward(&next_tok, 1, pos_before, false, (use_mtp && eng.has_mtp), &m1_ms, greedy);
         eng.radius113=0.f;
+        if (decode_ret < 0) eng.failed113 = true;
         if(eng.failed113){
             mark_generation_error(st,"output_projection_failed");
             return st;
@@ -3310,7 +3324,11 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 4096; ++i) p4k[i] = p_prose[i % p_prose.size()];
             eng.reset_kv();
             auto t0 = std::chrono::steady_clock::now();
-            eng.forward(p4k.data(), 4096, 0, false, false);
+            const int32_t bench_ret = eng.forward(p4k.data(), 4096, 0, false, false);
+            if (bench_ret < 0) {
+                std::fprintf(stderr, "Metal prefill failed\n");
+                return 1;
+            }
             double ps = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             std::printf("[4K Raw Prefill] 4096 tokens in %.2fs -> %.1f tok/s!\n", ps, 4096.0 / ps);
             return 0;

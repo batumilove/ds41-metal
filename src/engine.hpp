@@ -4,6 +4,8 @@
 #include "vision.hpp"
 #include "safetensors.hpp"
 #include <cstdint>
+#include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
@@ -587,6 +589,22 @@ struct DS41Engine {
     std::string kv_fingerprint;
     bool kv_disk_on = false;
     uint32_t kv_disk_last = 0;   // tokens restored from disk by the most recent prefix lookup
+    struct FloorTiming {
+        bool on = false;
+        uint64_t tokenize_us = 0, find_us = 0, read_us = 0, mtl_copy_us = 0, restore_us = 0,
+                 forward_us = 0, save_copy_us = 0, write_us = 0, evict_us = 0;
+        uint32_t restored = 0, saved = 0, spills = 0;
+        static uint64_t now_us() {
+            return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        }
+    };
+    FloorTiming floor;
+    void floor_reset() {
+        const bool on = floor.on;
+        floor = FloorTiming{};
+        floor.on = on;
+    }
     uint32_t kv_window_tokens = 0;
     std::mutex kv_disk_mu;
     std::mutex kv_disk_write_mu;

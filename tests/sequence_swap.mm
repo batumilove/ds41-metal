@@ -127,6 +127,106 @@ int main() {
         assert(e.paired(pair,4,1000,2,1000,nullptr)==-2);
         assert(!e.mtl.ordered && e.live_tokens.size()==1002 && e.spare.live.size()==1002);
         assert(e.live_tokens.back()==2 && e.spare.live.back()==4);
-        std::puts("Two Metal sequences verified including residuals, normalization, rotated Engram input, KV, MTP, history and paired preflight");
+
+        // Per-lane snapshot save/restore and isolation at B=2. Each lane owns
+        // its KV and history; saving or restoring one lane never mutates the
+        // other lane's buffers or live token bookkeeping.
+        e.cfg.batch_decode = 2;
+        e.cfg.num_layers = 40;
+        e.layers.resize(40);
+        for (int l : {2,8,14,20}) {
+            e.layers[l].is_kv_source = true;
+            e.layers[l].compress_ratio = l == 20 ? 1 : 2;
+        }
+        auto fill_current = [&](unsigned char v) {
+            for (auto& c : e.kv_caches) std::memset([c.win_kv contents], v, 256u * 512u * 2u);
+            for (auto& c : e.mtp_kv_caches) std::memset([c.win_kv contents], v, 256u * 512u * 2u);
+            for (int l : {2,8,14}) {
+                if (e.kv_caches[l].comp_kv_st)
+                    std::memset([e.kv_caches[l].comp_kv_st contents], v, 512u * 4u);
+                if (e.kv_caches[l].comp_sc_st)
+                    std::memset([e.kv_caches[l].comp_sc_st contents], v, 512u * 4u);
+            }
+        };
+        auto fill_spare = [&](unsigned char v) {
+            for (auto& c : e.spare.kv) std::memset([c.win_kv contents], v, 256u * 512u * 2u);
+            for (auto& c : e.spare.mtp) std::memset([c.win_kv contents], v, 256u * 512u * 2u);
+            for (int l : {2,8,14}) {
+                if (e.spare.kv[l].comp_kv_st)
+                    std::memset([e.spare.kv[l].comp_kv_st contents], v, 512u * 4u);
+                if (e.spare.kv[l].comp_sc_st)
+                    std::memset([e.spare.kv[l].comp_sc_st contents], v, 512u * 4u);
+            }
+        };
+        auto check_current = [&](unsigned char v) {
+            for (auto& c : e.kv_caches) assert(((const unsigned char*)[c.win_kv contents])[0] == v);
+            for (int l : {2,8,14})
+                if (e.kv_caches[l].comp_kv_st)
+                    assert(((const unsigned char*)[e.kv_caches[l].comp_kv_st contents])[5] == v);
+        };
+        auto check_spare = [&](unsigned char v) {
+            for (auto& c : e.spare.kv) assert(((const unsigned char*)[c.win_kv contents])[0] == v);
+            for (int l : {2,8,14})
+                if (e.spare.kv[l].comp_kv_st)
+                    assert(((const unsigned char*)[e.spare.kv[l].comp_kv_st contents])[5] == v);
+        };
+        assert(e.select_lane(0));
+        fill_current(0x11);
+        const std::vector<int32_t> seqA = {10,11,12,13,14};
+        const std::vector<int32_t> seqB = {20,21,22,23,24};
+        std::vector<int32_t> promptA = seqA, promptB = seqB;
+        promptA.push_back(99); promptB.push_back(98);
+        const size_t snaps = e.kv_snapshots.size();
+        e.save_kv_snapshot(seqA, uint32_t(seqA.size()), false, false, nullptr, true, 0);
+        assert(e.kv_snapshots.size() == snaps + 1);
+        assert(e.select_lane(1));
+        fill_current(0x22);
+        e.live_tokens = seqB;
+        e.engram.seq_cache.assign(seqB.begin(), seqB.end());
+        assert(e.select_lane(0));
+        // Save lane 1 while lane 0 is selected: explicit lane id reads the
+        // parked lane without changing the current lane.
+        e.save_kv_snapshot(seqB, uint32_t(seqB.size()), false, false, nullptr, true, 1);
+        assert(e.kv_snapshots.size() == snaps + 2 && e.current_lane_id == 0);
+        // Mutate both lanes after saving.
+        fill_current(0x33);
+        fill_spare(0x44);
+        e.spare.live = {77,78};
+        e.spare.seq = {55,56};
+        // Restore lane 0: lane 1's parked KV/history stays untouched.
+        bool seeded = true;
+        assert(e.restore_best_prefix(promptA, seeded, false, nullptr, 0) == seqA.size());
+        assert(!seeded && e.current_lane_id == 0);
+        check_current(0x11);
+        check_spare(0x44);
+        assert(e.live_tokens == seqA && e.spare.live == std::vector<int32_t>({77,78}));
+        // Restore lane 1 while lane 0 stays selected: lane 0 is untouched.
+        assert(e.restore_best_prefix(promptB, seeded, false, nullptr, 1) == seqB.size());
+        check_current(0x11);
+        check_spare(0x22);
+        assert(e.live_tokens == seqA && e.spare.live == seqB);
+        // No snapshot save, restore or lane reset while any lane's GPU work
+        // may still reference swapped buffers.
+        e.gpu_inflight_lanes.store(3u);
+        e.save_kv_snapshot(seqA, uint32_t(seqA.size()), false, false, nullptr, true, 0);
+        assert(e.kv_snapshots.size() == snaps + 2);
+        assert(e.restore_best_prefix(promptA, seeded, false, nullptr, 0) == 0);
+        assert(!e.reset_lane(1));
+        check_current(0x11);
+        check_spare(0x22);
+        e.gpu_inflight_lanes.store(0u);
+        // Resetting the parked lane clears only that lane.
+        assert(e.reset_lane(1));
+        assert(e.spare.live.empty() && e.spare.seq.empty());
+        check_current(0x11);
+        check_spare(0x00);
+        assert(e.live_tokens == seqA);
+        // Per-lane disk markers follow the selected lane across exchange.
+        e.set_lane_disk_last(0, 123);
+        e.set_lane_disk_last(1, 456);
+        assert(e.lane_disk_last(0) == 123 && e.lane_disk_last(1) == 456);
+        assert(e.select_lane(1) && e.kv_disk_last == 456);
+        assert(e.select_lane(0) && e.kv_disk_last == 123);
+        std::puts("Two Metal sequences verified including residuals, normalization, rotated Engram input, KV, MTP, history, paired preflight and per-lane snapshots");
     }
 }

@@ -92,6 +92,12 @@ forward = s.index('int32_t DS41Engine::forward(')
 end = s.index('void DS41Engine::flush_mtp(', forward)
 dual = decl.replace('int32_t paired(', 'int32_t DS41Engine::paired(')+''' {
     @autoreleasepool {
+        GpuLaneBusy lane_busy(gpu_inflight_lanes, 3u);
+        if (gpu_context_failed) {
+            failed113 = true;
+            mtl.ordered = false;
+            return -2;
+        }
         if (!split || split>=M || M>12 || M>cfg.max_chunk || has_mtp || !cfg.load_lm_head ||
             spare.kv.size()!=kv_caches.size() || !spare.hidden || !spare.mtp_x ||
             !b_main_hidden || !b_mtp_main_x || start_pos>=cfg.max_seq_len ||
@@ -101,9 +107,12 @@ dual = decl.replace('int32_t paired(', 'int32_t DS41Engine::paired(')+''' {
             return -1;
         // A gap cannot be recovered by ordinary forward(), which would
         // fill missing history with padding. Reject before changing either lane.
-        if (live_tokens.size()<start_pos || spare.live.size()<other_start ||
-            engram.seq_cache.size()<start_pos || spare.seq.size()<other_start)
-            return -2;
+        const bool lane0_gap = live_tokens.size()<start_pos || engram.seq_cache.size()<start_pos;
+        const bool lane1_gap = spare.live.size()<other_start || spare.seq.size()<other_start;
+        if (lane0_gap || lane1_gap) {
+            if (cfg.batch_decode < 2u || (lane0_gap && lane1_gap)) return -2;
+            return lane0_gap ? -3 : -4;
+        }
         auto t0 = std::chrono::steady_clock::now();
         const bool return_all_logits=true, seed_mtp_kv=false, greedy_only=false;
         constexpr int ced_mode=0;
@@ -252,8 +261,20 @@ a=dual.index('        if(short113 && cb.status!=MTLCommandBufferStatusCompleted)
 b=dual.index('        double ms = std::chrono',a)
 dual=dual[:a]+r'''        probe_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime)*1e3;
         const auto* ids=static_cast<const int32_t*>(b_argmax.contents);
-        if (cb.status!=MTLCommandBufferStatusCompleted ||
-            std::any_of(ids,ids+M,[](int32_t id){ return uint32_t(id)>=129280u; })) {
+        if (!check_cb_done(cb, "Metal paired forward")) {
+            wait_engram_prefetch();
+            return -2;
+        }
+        if (std::any_of(ids,ids+M,[](int32_t id){ return uint32_t(id)>=129280u; })) {
+            if (cfg.batch_decode >= 2u) {
+                const bool bad0=std::any_of(ids,ids+split,[](int32_t id){ return uint32_t(id)>=129280u; });
+                const bool bad1=std::any_of(ids+split,ids+M,[](int32_t id){ return uint32_t(id)>=129280u; });
+                if (bad0 != bad1) {
+                    std::fprintf(stderr,"[dual] Metal verification failed on lane %d\n", bad0 ? 0 : 1);
+                    mtl.ordered=false;
+                    return bad0 ? -3 : -4;
+                }
+            }
             std::fprintf(stderr,"[dual] Metal verification failed, discarding both sequences\n");
             mtl.ordered=false;
             return -2;

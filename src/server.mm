@@ -1268,6 +1268,24 @@ inline Action plan(const Point *d,int w,int cap,int maxrows){
 }
 
 
+struct FloorEmit {
+    ds41::DS41Engine& eng;
+    const GenStats& st;
+    bool emit;
+    ~FloorEmit() {
+        if (!emit || !eng.floor.on) return;
+        const auto& f = eng.floor;
+        std::printf("[floor] prompt=%d cached=%d disk=%u tok_us=%llu find_us=%llu read_us=%llu mtl_copy_us=%llu restore_us=%llu forward_us=%llu save_copy_us=%llu write_us=%llu evict_us=%llu saved=%u spills=%u\n",
+                    st.prompt_tokens, st.cached_tokens, eng.kv_disk_last,
+                    (unsigned long long)f.tokenize_us, (unsigned long long)f.find_us,
+                    (unsigned long long)f.read_us, (unsigned long long)f.mtl_copy_us,
+                    (unsigned long long)f.restore_us, (unsigned long long)f.forward_us,
+                    (unsigned long long)f.save_copy_us, (unsigned long long)f.write_us,
+                    (unsigned long long)f.evict_us, f.saved, f.spills);
+        std::fflush(stdout);
+    }
+};
+
 template<class Engine>
 static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
                              const std::vector<int32_t>& prompt_ids, int max_tokens,
@@ -1280,6 +1298,7 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
                              ds41::GateGuard* owner = nullptr,
                              DualPairCoordinator* dual = nullptr) {
     GenStats st;
+    FloorEmit floor_emit{eng, st, req != nullptr};
     st.prompt_tokens = (int)prompt_ids.size();
     auto stopped = [&]() {
         if (st.cancelled || (cancelled && cancelled())) {
@@ -1572,9 +1591,11 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
             // on the next request. Populate its last 128 keys too.
             bool seed_mtp = !encoder_only && use_mtp && eng.has_mtp &&
                 (seg_ced ? is_last_in_seg : (pos + chunk + 128u >= seg_end));
+            const uint64_t floor_fwd0 = eng.floor.on ? ds41::DS41Engine::FloorTiming::now_us() : 0;
             next_tok = eng.forward(prompt_ids.data() + pos, chunk, pos, false, seed_mtp, nullptr, false, ced_mode,
                                    has_images ? image_spans : nullptr, next_start, next_chunk, 0, 1,
                                    encoder_checkpoint);
+            if (eng.floor.on) eng.floor.forward_us += ds41::DS41Engine::FloorTiming::now_us() - floor_fwd0;
             if (next_tok<0) {
                 mark_generation_error(st,"encoder_checkpoint_failed");
                 return st;
@@ -1594,7 +1615,9 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
     if (pos < total_prompt) {
         if (stopped()) return st;
         bool seed_mtp = (use_mtp && eng.has_mtp);
+        const uint64_t floor_fwd0 = eng.floor.on ? ds41::DS41Engine::FloorTiming::now_us() : 0;
         next_tok = eng.forward(prompt_ids.data() + pos, total_prompt - pos, pos, false, seed_mtp, nullptr, false, 0, nullptr);
+        if (eng.floor.on) eng.floor.forward_us += ds41::DS41Engine::FloorTiming::now_us() - floor_fwd0;
         if (stopped()) return st;
         if (seed_mtp) mtp_kv_valid = true;
         pos = total_prompt;
@@ -3514,10 +3537,12 @@ int main(int argc, char** argv) {
                     if (!acquired(lk)) { ::close(cfd); return; }
                     auto cancelled = [&] { return client.stream_cancelled(); };
                     const double wait_s = lk.ticket.wait_s;
+                    eng.floor_reset();
                     auto t_tok0 = std::chrono::steady_clock::now();
                     auto raw_ids = tok.encode_chat_v41(
                         creq.messages, creq.tool_schemas_json, creq.thinking, creq.reasoning_effort, encode_json_args_to_dsml);
                     double tok_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_tok0).count();
+                    if (eng.floor.on) eng.floor.tokenize_us = uint64_t(tok_s * 1e6);
                     std::vector<int32_t> prompt_ids;
                     std::vector<ds41::EncodedImageSpan> image_spans;
                     std::string img_err;
@@ -3652,12 +3677,14 @@ int main(int argc, char** argv) {
                     ds41::GateGuard lk(infer_gate, wants_stream, false, ds41::fleet_admission(hdr_block), cancelled);
                     if (!acquired(lk)) { ::close(cfd); return; }
                     const double wait_s = lk.ticket.wait_s;
+                    eng.floor_reset();
                     const auto t_tok0 = std::chrono::steady_clock::now();
                     std::string prev_id;
                     ChatReq creq = parse_responses_req(body, resp_store, prev_id);
                     auto raw_ids = tok.encode_chat_v41(
                         creq.messages, creq.tool_schemas_json, creq.thinking, creq.reasoning_effort, encode_json_args_to_dsml);
                     const double tok_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_tok0).count();
+                    if (eng.floor.on) eng.floor.tokenize_us = uint64_t(tok_s * 1e6);
                     std::vector<int32_t> prompt_ids;
                     std::vector<ds41::EncodedImageSpan> image_spans;
                     std::string img_err;

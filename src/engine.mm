@@ -19,6 +19,37 @@
 
 namespace ds41 {
 
+namespace {
+struct FloorTimer {
+    uint64_t* slot;
+    uint64_t t0 = 0;
+    bool on;
+    FloorTimer(DS41Engine& e, uint64_t& s)
+        : slot(&s), on(e.floor.on) {
+        if (on) t0 = DS41Engine::FloorTiming::now_us();
+    }
+    ~FloorTimer() {
+        if (on) *slot += DS41Engine::FloorTiming::now_us() - t0;
+    }
+};
+struct SmallMTimer {
+    uint32_t m;
+    bool prefill;
+    bool on;
+    uint64_t t0 = 0;
+    SmallMTimer(bool on_, uint32_t m_)
+        : m(m_), prefill(m_ > 8u), on(on_) {
+        if (on) t0 = DS41Engine::FloorTiming::now_us();
+    }
+    ~SmallMTimer() {
+        if (!on) return;
+        const uint64_t us = DS41Engine::FloorTiming::now_us() - t0;
+        std::printf("[smallm] M=%u chunk_tokens=%u is_prefill=%d fwd_us=%llu\n",
+                    m, m, prefill ? 1 : 0, (unsigned long long)us);
+        std::fflush(stdout);
+    }
+};
+}
 
 // ---- Prefix KV disk tiers ---------------------------------------------------
 // One file per snapshot: header, tokens, sliding windows, compressor state, then
@@ -767,6 +798,10 @@ static void load_layer_common(MetalCtx& mtl, const SafetensorsRepo& repo,
 
 bool DS41Engine::init(const EngineConfig& config) {
     cfg = config;
+    {
+        const char* v = std::getenv("DS41_FLOOR_TIMING");
+        floor.on = v && *v && std::strcmp(v, "0") != 0;
+    }
     auto t0 = std::chrono::steady_clock::now();
     if (!mtl.init(cfg.shader_path.c_str())) return false;
     if (!repo.load_index(cfg.model_dir)) {
@@ -5894,6 +5929,7 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                             const std::function<bool()>& encoder_checkpoint) {
     @autoreleasepool {
         auto t0 = std::chrono::steady_clock::now();
+        SmallMTimer smallm(floor.on, M);
         // All target verification and one-token decode passes must use
         // these reductions. Prefill and DSpark retain their own paths.
         mtl.ordered=(return_all_logits || gpu_ms_out!=nullptr) && M<=12;
@@ -7522,6 +7558,7 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
     if (len == 0 || len > seq.size()) return;
     std::vector<ImageSpanSig> prefix_imgs;
     if (!extract_img_prefix_sigs(img_sigs, len, prefix_imgs)) return;
+    const uint64_t floor_save_t0 = floor.on ? FloorTiming::now_us() : 0;
     @autoreleasepool {
         KVSnapshot snap;
         snap.tokens.assign(seq.begin(), seq.begin() + len);
@@ -7584,6 +7621,10 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
         }
         snap.used = kv_now_s();
         kv_snapshots.push_back(std::move(snap));
+        if (floor.on) {
+            floor.save_copy_us += FloorTiming::now_us() - floor_save_t0;
+            ++floor.saved;
+        }
 
         // Bound the hot snapshot pool by count and bytes, reserving pinned prefixes.
         auto snap_gpu_bytes = [](const KVSnapshot& s) -> size_t {
@@ -7595,6 +7636,8 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
         constexpr size_t MAX_PINNED = 8;
         constexpr size_t MAX_GPU_BYTES = 36ULL << 30;
 
+        const uint64_t floor_evict_t0 = floor.on ? FloorTiming::now_us() : 0;
+        const uint64_t floor_write_before = floor.on ? floor.write_us : 0;
         size_t pinned_cnt = 0, total_gpu_bytes = 0;
         for (const auto& s : kv_snapshots) {
             if (s.pinned) ++pinned_cnt;
@@ -7624,6 +7667,11 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
             total_gpu_bytes -= snap_gpu_bytes(kv_snapshots[victim]);
             kv_disk_spill(kv_snapshots[victim]);
             kv_snapshots.erase(kv_snapshots.begin() + victim);
+        }
+        if (floor.on) {
+            const uint64_t cap_us = FloorTiming::now_us() - floor_evict_t0;
+            const uint64_t write_us = floor.write_us - floor_write_before;
+            floor.evict_us += cap_us > write_us ? cap_us - write_us : 0;
         }
     }
 }
@@ -7669,6 +7717,7 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
     uint32_t best_len = 0;
     kv_disk_last = 0;
     std::vector<ImageSpanSig> prefix_imgs;
+    const uint64_t floor_find_t0 = floor.on ? FloorTiming::now_us() : 0;
     for (int idx = 0; idx < (int)kv_snapshots.size(); ++idx) {
         const auto& s = kv_snapshots[idx];
         uint32_t L = (uint32_t)s.tokens.size();
@@ -7681,6 +7730,7 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
         best_idx = idx;
         best_len = L;
     }
+    if (floor.on) floor.find_us += FloorTiming::now_us() - floor_find_t0;
     // A file on disk may hold a longer prefix than memory does. The loaded
     // snapshot joins the pool and takes the same restore path as any other.
     auto try_disk = [&](uint32_t min_len) -> bool {
@@ -7721,6 +7771,8 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
         try_disk(best_len + 1u);
     }
     @autoreleasepool {
+        const uint64_t floor_restore_t0 = floor.on ? FloorTiming::now_us() : 0;
+        uint64_t floor_mtl_us = 0;
         // Move matched snapshot to MRU tail
         if (best_idx + 1 < (int)kv_snapshots.size()) {
             KVSnapshot tmp = std::move(kv_snapshots[best_idx]);
@@ -7749,6 +7801,7 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
             }
         }
         static const int kv_src_layers[4] = {2, 8, 14, 20};
+        const uint64_t floor_mtl_t0 = floor.on ? FloorTiming::now_us() : 0;
         id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         bool did_blit = false;
@@ -7763,11 +7816,19 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
         }
         [blit endEncoding];
         if (did_blit) { [cb commit]; [cb waitUntilCompleted]; }
+        if (floor.on) {
+            floor_mtl_us = FloorTiming::now_us() - floor_mtl_t0;
+            floor.mtl_copy_us += floor_mtl_us;
+        }
 
         live_tokens = snap.tokens;
         wait_engram_prefetch();
         engram.reset();
         engram.update_tokens(snap.tokens.data(), best_len, 0);
+        if (floor.on) {
+            floor.restore_us += FloorTiming::now_us() - floor_restore_t0 - floor_mtl_us;
+            floor.restored = best_len;
+        }
         return best_len;
     }
 }
@@ -7979,6 +8040,7 @@ id<MTLBuffer> DS41Engine::kv_disk_serialize(const KVSnapshot& snap) const {
 }
 
 bool DS41Engine::kv_disk_store(KVSnapshot& snap, bool wait) {
+    FloorTimer floor_timer(*this, floor.write_us);
     if (!kv_disk_on || snap.tokens.empty() || !snap.img_sigs.empty()) return false;
     if (uint64_t(snap.tokens.size()) >= cfg.max_seq_len) return false;
     if (!snap.disk_path.empty()) return true;
@@ -8095,6 +8157,7 @@ bool DS41Engine::kv_disk_store(KVSnapshot& snap, bool wait) {
         if (!ok) snap.disk_path.clear();
         return ok;
     } else {
+        if (floor.on) ++floor.spills;
         ++kv_disk_inflight;
         std::thread([this, body = std::move(body), finish = std::move(finish)]() mutable {
             @autoreleasepool {
@@ -8109,6 +8172,7 @@ bool DS41Engine::kv_disk_store(KVSnapshot& snap, bool wait) {
 }
 
 bool DS41Engine::kv_disk_load(const KvDiskEntry& e, KVSnapshot& snap, KvReadFailure& failure) {
+    FloorTimer floor_timer(*this, floor.read_us);
     failure = {};
     kv_disk_last = 0;
     const int fd = ::open(e.path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
@@ -8215,6 +8279,7 @@ bool DS41Engine::kv_disk_load(const KvDiskEntry& e, KVSnapshot& snap, KvReadFail
 bool DS41Engine::kv_disk_find(const std::vector<int32_t>& prompt_ids, uint32_t min_len,
                               uint32_t max_len, bool need_mtp, KvDiskEntry& match) {
     if (!kv_disk_on || !min_len || min_len > max_len) return false;
+    FloorTimer floor_timer(*this, floor.find_us);
     std::lock_guard<std::mutex> lk(kv_disk_mu);
     const KvDiskEntry* best = nullptr;
     for (const auto& e : kv_disk_index) {

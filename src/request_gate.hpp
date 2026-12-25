@@ -315,6 +315,17 @@ public:
         suspend(lk, t, Clock::now());
         return true;
     }
+    // Transfer ownership between two resident lanes during prefill. Both
+    // lanes must hold distinct resident slots and neither may be decoding.
+    bool pair_offer_prefill(Ticket& t) {
+        std::unique_lock<std::mutex> lk(mu);
+        if (active != &t || !suspended || t.lane < 0 || t.lane > 1 ||
+            suspended->lane < 0 || suspended->lane > 1 ||
+            t.lane == suspended->lane || t.decoding || suspended->decoding ||
+            t.output_only || suspended->output_only) return false;
+        suspend(lk, t, Clock::now());
+        return true;
+    }
     // Install a fresh guest sequence once. For subsequent handoffs the
     // resuming thread swaps back its own state, including after cancellation.
     // Keep Metal allocation, command completion and swaps outside the mutex.

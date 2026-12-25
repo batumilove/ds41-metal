@@ -14,6 +14,7 @@
 #include <mutex>
 #include <sys/stat.h>
 #include "sampling.hpp"
+#include "prefill_pair.hpp"
 
 namespace ds41 {
 
@@ -416,6 +417,11 @@ struct EngineConfig {
     bool dual_decode = false;
     // M1 B=2 continuous decode lanes. 0/1 keep the serial/legacy paths.
     uint32_t batch_decode = 0;
+    // M1 B=2 prefill pairing. 2 enables the resident lane prefill coordinator;
+    // this build leaves row-packed attention/indexer/KV kernels serial and
+    // falls back to solo forwards per lane.
+    uint32_t batch_prefill = 0;
+    bool lane_mode() const { return batch_decode >= 2u || batch_prefill >= 2u; }
     uint32_t max_chunk = 8192;
     std::vector<int32_t> shortlist_ids;
 };
@@ -541,6 +547,13 @@ struct DS41Engine {
     double probe_gpu_ms = 0;
     int32_t paired(const int32_t* token_ids, uint32_t M, uint32_t start_pos,
                    uint32_t split, uint32_t other_start, double* gpu_ms_out);
+
+    // M1 prefill pairing. The two resident lanes' chunks are submitted
+    // together; when row-packed kernels are unavailable this runs each lane's
+    // exact solo forward on its own lane state (blocker names the cause).
+    PrefillBlockers prefill_pair_blockers() const;
+    PrefillPairOutcome forward_prefill_pair(const PrefillPairRequest& first,
+                                            const PrefillPairRequest& second);
 
     // Reusable scratchpads (zero runtime allocations!)
     id<MTLBuffer> b_tok_ids = nil;

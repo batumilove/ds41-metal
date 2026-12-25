@@ -4,6 +4,13 @@ Build from the repository root on Apple Silicon with the Metal 4 SDK.
 
 ## Offline checks without model weights
 
+`make test-prefill-pair` runs two synthetic lanes through the resident-lane
+prefill coordinator with deterministic row accumulators and KV maps, in both
+row-packed and serial-fallback modes, and compares per-lane outputs and KV
+with serial solo prefill. It also checks `--batch-prefill` flag-off behaviour
+and that the production engine reports the attention/indexer/KV blockers
+(see `docs/batch-prefill.md`).
+
 `make test-dual-scheduler` runs the CPU scheduler under AddressSanitizer
 and UndefinedBehaviorSanitizer. It checks immediate solo progress, 200
 consecutive pairs, queue priority, width and memory declines, cancellation,

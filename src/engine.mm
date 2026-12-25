@@ -5004,7 +5004,7 @@ bool DS41Engine::init(const EngineConfig& config) {
     b_active_map    = mtl.alloc_shared(129280ull*4);
     b_img_mask      = mtl.alloc_shared(size_t(MC));
     b_dummy         = mtl.alloc_private_rw(256);
-    if (cfg.dual_decode || cfg.batch_decode >= 2) {
+    if (cfg.dual_decode || cfg.lane_mode()) {
         // These buffers hold the second lane's index-topk and packed residual
         // rows. Use optional Metal allocations here so a preparation flag can
         // fall back to the serial scheduler instead of aborting init().
@@ -8539,6 +8539,70 @@ void DS41Engine::kv_disk_drain(double budget_s) {
             return;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
+
+PrefillBlockers DS41Engine::prefill_pair_blockers() const {
+    PrefillBlockers b;
+    b.supported = false;
+    b.reason =
+        "row-packed prefill blocked by single-lane KV/attention/indexer kernels; "
+        "falling back to solo prefill per lane (see docs/batch-prefill.md)";
+    return b;
+}
+
+PrefillPairOutcome DS41Engine::forward_prefill_pair(const PrefillPairRequest& first,
+                                                    const PrefillPairRequest& second) {
+    @autoreleasepool {
+        PrefillPairOutcome out;
+        const PrefillBlockers blockers = prefill_pair_blockers();
+        out.blocker = blockers.reason;
+        out.row_packed = false;
+        if ((first.lane != 0 && first.lane != 1) || (second.lane != 0 && second.lane != 1) ||
+            first.lane == second.lane || !first.tokens || !second.tokens ||
+            first.count == 0 || second.count == 0 ||
+            first.count > cfg.max_chunk || second.count > cfg.max_chunk ||
+            first.start_pos >= cfg.max_seq_len || second.start_pos >= cfg.max_seq_len ||
+            first.count > cfg.max_seq_len - first.start_pos ||
+            second.count > cfg.max_seq_len - second.start_pos ||
+            first.run_key != second.run_key) {
+            out.ok[0] = out.ok[1] = false;
+            out.next_tok[0] = out.next_tok[1] = -1;
+            out.blocker = "invalid prefill pair request";
+            return out;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint32_t origin = current_lane_id;
+        const PrefillPairRequest* reqs[2] = {&first, &second};
+        // Run in lane order so the serial fallback matches the solo schedule.
+        if (reqs[0]->lane > reqs[1]->lane) std::swap(reqs[0], reqs[1]);
+        bool any_fail = false;
+        for (int k = 0; k < 2; ++k) {
+            const PrefillPairRequest& r = *reqs[k];
+            const int idx = (&r == &first) ? 0 : 1;
+            if (current_lane_id != uint32_t(r.lane) && !select_lane(uint32_t(r.lane))) {
+                out.ok[idx] = false;
+                out.next_tok[idx] = -1;
+                any_fail = true;
+                continue;
+            }
+            radius113 = 0.f;
+            const int32_t ret = forward(r.tokens, r.count, r.start_pos, false, r.seed_mtp,
+                                        nullptr, false, r.ced_mode, nullptr, 0, 0, 0, 1, {});
+            out.ok[idx] = ret >= 0;
+            out.next_tok[idx] = ret;
+            if (ret < 0) any_fail = true;
+        }
+        if (current_lane_id != origin && !select_lane(origin)) {
+            out.ok[0] = out.ok[1] = false;
+            out.next_tok[0] = out.next_tok[1] = -1;
+            any_fail = true;
+            out.blocker = "lane restore failed during prefill pair fallback";
+        }
+        if (any_fail) failed113 = true;
+        out.gpu_ms = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - t0).count();
+        return out;
     }
 }
 

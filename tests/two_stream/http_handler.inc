@@ -83,6 +83,7 @@ static SsePrefixes test_http(const ds41::BPETokenizer& base, bool enable, bool b
     const std::vector<std::string> model_aliases;
     Gate infer_gate;
     DualPairCoordinator dual_coordinator;
+    ds41::PrefillPairCoordinator prefill_coordinator;
     assert(!dual_scheduler_enabled(eng,true));
     eng.second_topk=eng.second_rows=eng.b_active_map; // Only presence is inspected.
     cfg.yield_prefill=false;

@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "dual_scheduler.hpp"
+#include "prefill_pair.hpp"
 #include "request_gate.hpp"
 #include "tokenizer.hpp"
 #include <arpa/inet.h>
@@ -576,6 +577,19 @@ static uint64_t dual_profile_key(const ChatReq& r) {
     for (float v : {p.bridge_floor,p.coupled,p.prompt_width,p.mix,p.smooth,p.extra,p.margin,p.threshold,
                     p.confidence,p.cost,p.tree_weight,r.temperature,r.top_p}) add_f(v);
     add_i(r.thinking ? 1 : 0);
+    return h;
+}
+
+static uint64_t prefill_run_key(const ds41::DS41Engine& eng) {
+    uint64_t h = 0xD541D541ULL;
+    auto add = [&](uint64_t v) {
+        h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+    };
+    add(eng.mtl.dense); add(eng.mtl.optimized_experts); add(eng.mtl.shmma);
+    add(eng.mtl.mma_from); add(eng.mtl.multi); add(eng.mtl.stable);
+    add(eng.mtl.fastgate); add(eng.mtl.qkv); add(eng.mtl.fast_rms);
+    add(eng.mtl.quick_sample); add(eng.mtl.pack_scales);
+    add(eng.use_markov_table); add(eng.use_head12); add(eng.draft_top3);
     return h;
 }
 
@@ -1279,7 +1293,8 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
                              const std::vector<ds41::EncodedImageSpan>* image_spans = nullptr,
                              std::function<bool()> cancelled = nullptr, const ChatReq* req = nullptr,
                              ds41::GateGuard* owner = nullptr,
-                             DualPairCoordinator* dual = nullptr) {
+                             DualPairCoordinator* dual = nullptr,
+                             ds41::PrefillPairCoordinator* prefill = nullptr) {
     GenStats st;
     st.prompt_tokens = (int)prompt_ids.size();
     auto stopped = [&]() {
@@ -1297,10 +1312,10 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
         return st;
     }
 
-    const bool batch_lane = eng.cfg.batch_decode >= 2 && owner && owner->ticket.lane >= 0;
+    const bool batch_lane = eng.cfg.lane_mode() && owner && owner->ticket.lane >= 0;
     const uint32_t batch_lane_id = batch_lane ? uint32_t(owner->ticket.lane) : 0u;
     auto snapshot_lane = [&]() -> uint32_t {
-        return (eng.cfg.batch_decode >= 2 && owner && owner->ticket.lane >= 0)
+        return (eng.cfg.lane_mode() && owner && owner->ticket.lane >= 0)
             ? uint32_t(owner->ticket.lane) : eng.current_lane_id;
     };
     uint64_t local_rng = 0x9E3779B97F4A7C15ULL ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -1331,7 +1346,8 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
     };
     configure();
     eng.active_count=0;
-    if (eng.cfg.batch_decode >= 2) eng.set_lane_disk_last(snapshot_lane(), 0);
+    const uint64_t prefill_key = prefill_run_key(eng);
+    if (eng.cfg.lane_mode()) eng.set_lane_disk_last(snapshot_lane(), 0);
     else eng.kv_disk_last=0;
     use_mtp = use_mtp && opts.mtp;
     use_prefix_cache = use_prefix_cache && opts.cache;
@@ -1445,7 +1461,7 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
         if(!use_mtp)mtp_kv_valid=false;
         st.cached_tokens = (int)pos;
     } else {
-        if (eng.cfg.batch_decode >= 2) eng.reset_lane(snapshot_lane());
+        if (eng.cfg.lane_mode()) eng.reset_lane(snapshot_lane());
         else eng.reset_kv();
         if (eng.gpu_context_failed) {
             mark_generation_error(st,"encoder_checkpoint_failed");
@@ -1602,9 +1618,31 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
             // on the next request. Populate its last 128 keys too.
             bool seed_mtp = !encoder_only && use_mtp && eng.has_mtp &&
                 (seg_ced ? is_last_in_seg : (pos + chunk + 128u >= seg_end));
-            next_tok = eng.forward(prompt_ids.data() + pos, chunk, pos, false, seed_mtp, nullptr, false, ced_mode,
-                                   has_images ? image_spans : nullptr, next_start, next_chunk, 0, 1,
-                                   encoder_checkpoint);
+            bool paired_prefill = false;
+            if (prefill && owner && eng.cfg.batch_prefill >= 2 && eng.cfg.lane_mode() &&
+                owner->ticket.lane >= 0 && !has_images && !encoder_only &&
+                next_start == 0 && next_chunk == 0 && chunk <= 4095u &&
+                pos + chunk <= eng.cfg.max_seq_len) {
+                ds41::PrefillPairRequest preq;
+                preq.lane = owner->ticket.lane;
+                preq.tokens = prompt_ids.data() + pos;
+                preq.count = chunk;
+                preq.start_pos = pos;
+                preq.seed_mtp = seed_mtp;
+                preq.ced_mode = ced_mode;
+                preq.run_key = prefill_key;
+                const auto proute = prefill->begin(eng, *owner, preq);
+                if (proute.valid()) {
+                    paired_prefill = true;
+                    next_tok = proute.status == ds41::PrefillPairResult::Done ? proute.next_tok : -1;
+                }
+            }
+            if (!paired_prefill) {
+                if (prefill && eng.cfg.batch_prefill >= 2) configure();
+                next_tok = eng.forward(prompt_ids.data() + pos, chunk, pos, false, seed_mtp, nullptr, false, ced_mode,
+                                       has_images ? image_spans : nullptr, next_start, next_chunk, 0, 1,
+                                       encoder_checkpoint);
+            }
             if (next_tok<0) {
                 mark_generation_error(st,"encoder_checkpoint_failed");
                 return st;
@@ -3242,6 +3280,7 @@ int main(int argc, char** argv) {
                             "  --no-mtp               Disable DSpark MTP speculative decoding\n"
                             "  --dual-decode          Enable exact two-stream target verification and compatible request pairing\n"
                             "  --batch-decode <N>     M1 continuous decode lanes: 2 enables B=2 resident lanes, <=1 disables (default 0)\n"
+                            "  --batch-prefill <N>    M1 prefill pairing: 2 pairs resident lanes' prefill chunks; kernels fall back to solo per lane (default 0)\n"
                             "  --no-prefill-yield      Disable time sharing of text prefill and decode\n"
                             "  --no-ced               Disable CED prefill skip\n"
                             "  --bench                Run built-in benchmark mode\n");
@@ -3279,6 +3318,18 @@ int main(int argc, char** argv) {
             }
             else if (a == "--batch-decode") {
                 std::fprintf(stderr, "--batch-decode requires a lane count (0, 1 or 2)\n");
+                return 1;
+            }
+            else if (a == "--batch-prefill" && i + 1 < argc) {
+                const int n = std::atoi(argv[++i]);
+                if (n < 0 || n > 2) {
+                    std::fprintf(stderr, "--batch-prefill %d is not supported (M1 supports 0, 1 or 2)\n", n);
+                    return 1;
+                }
+                cfg.batch_prefill = uint32_t(n);
+            }
+            else if (a == "--batch-prefill") {
+                std::fprintf(stderr, "--batch-prefill requires a lane count (0, 1 or 2)\n");
                 return 1;
             }
             else if (a == "--no-prefill-yield") cfg.yield_prefill = false;
@@ -3433,14 +3484,18 @@ int main(int argc, char** argv) {
                     pair_enabled ? "paired-compatible" : "serial");
         if (cfg.batch_decode >= 2)
             std::printf("batch-decode=%u lanes=%u\n", cfg.batch_decode, cfg.batch_decode >= 2 ? 2u : 0u);
+        if (cfg.batch_prefill >= 2)
+            std::printf("batch-prefill=%u paired=%s blockers=%s\n", cfg.batch_prefill,
+                        cfg.lane_mode() ? "resident-lanes" : "disabled", eng.prefill_pair_blockers().reason);
         std::fflush(stdout);
 
         std::signal(SIGPIPE, SIG_IGN);
 
         ds41::RequestGate infer_gate(std::chrono::seconds(12), std::chrono::seconds(120),
                                      std::chrono::seconds(4), 15.0, 5.0,
-                                     cfg.batch_decode >= 2 ? 2u : 0u);
+                                     cfg.lane_mode() ? 2u : 0u);
         DualPairCoordinator dual_coordinator;
+        ds41::PrefillPairCoordinator prefill_coordinator;
 
         // Keep the 296 GB MTLResidencySet hot in AGX GPU page tables across idle gaps (>10s idle otherwise incurs a ~3.2s re-wire stall).
         std::thread([&]() {
@@ -3557,11 +3612,20 @@ int main(int argc, char** argv) {
                     if (!json.empty() && json.back() == '}') json.pop_back();
                     json += ",\"dual_paired\":" + std::to_string(dual_coordinator.paired_count()) +
                             ",\"dual_declined\":" + std::to_string(dual_coordinator.declined_count()) + "}";
-                    if (cfg.batch_decode >= 2) {
+                    if (cfg.batch_decode >= 2 || cfg.batch_prefill >= 2) {
                         json.pop_back();
-                        json += ",\"batch_decode\":" + std::to_string(cfg.batch_decode) +
-                                ",\"dual_isolated\":" + std::to_string(dual_coordinator.isolated_count()) +
-                                ",\"lane_capacity\":" + std::to_string(infer_gate.decode_lane_capacity()) + "}";
+                        if (cfg.batch_decode >= 2) {
+                            json += ",\"batch_decode\":" + std::to_string(cfg.batch_decode) +
+                                    ",\"dual_isolated\":" + std::to_string(dual_coordinator.isolated_count());
+                        }
+                        if (cfg.batch_prefill >= 2) {
+                            json += ",\"batch_prefill\":" + std::to_string(cfg.batch_prefill) +
+                                    ",\"prefill_paired_calls\":" + std::to_string(prefill_coordinator.paired_count()) +
+                                    ",\"prefill_pair_fallbacks\":" + std::to_string(prefill_coordinator.fallback_count()) +
+                                    ",\"prefill_pair_declined\":" + std::to_string(prefill_coordinator.declined_count()) +
+                                    ",\"prefill_pair_solo\":" + std::to_string(prefill_coordinator.solo_count());
+                        }
+                        json += ",\"lane_capacity\":" + std::to_string(infer_gate.decode_lane_capacity()) + "}";
                     }
                     client.send("HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
                                 "Content-Type: application/json\r\nContent-Length: " +
@@ -3645,7 +3709,7 @@ int main(int argc, char** argv) {
                     }
                     auto st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p,
                                            use_mtp, true, creq.thinking, creq.stop_seqs, on_piece,
-                                           &image_spans, cancelled, &creq, &lk, &dual_coordinator);
+                                           &image_spans, cancelled, &creq, &lk, &dual_coordinator, &prefill_coordinator);
                     if (st.cancelled || cancelled()) { ::close(cfd); return; }
                     // Final SSE events and JSON can block. Snapshot the last
                     // engine-owned values before resuming the waiting lane.
@@ -3806,7 +3870,7 @@ int main(int argc, char** argv) {
                                     }
                                     client.send( "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"" + msg_id + "\",\"output_index\":" + std::to_string(msg_idx) + ",\"content_index\":0,\"delta\":\"" + json_escape(piece) + "\"}\n\n");
                                 }
-                            }, &image_spans, cancelled, &creq, &lk);
+                            }, &image_spans, cancelled, &creq, &lk, nullptr, &prefill_coordinator);
 
                         if (st.cancelled || cancelled()) { ::close(cfd); return; }
                         if (!st.error_code.empty()) {
@@ -3838,7 +3902,7 @@ int main(int argc, char** argv) {
                         std::string terminal = st.finish_reason == "length" ? "response.incomplete" : "response.completed";
                         client.send( "event: " + terminal + "\ndata: {\"type\":\"" + terminal + "\",\"response\":" + full_j + "}\n\n");
                     } else {
-                        st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs, nullptr, &image_spans, cancelled, &creq, &lk);
+                        st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs, nullptr, &image_spans, cancelled, &creq, &lk, nullptr, &prefill_coordinator);
                         std::string j = build_responses_json(resp_id, created_at, creq.model, st);
                         if (st.cancelled || cancelled()) { ::close(cfd); return; }
                         if (!st.error_code.empty()) {

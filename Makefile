@@ -6,14 +6,14 @@ LDFLAGS  := -framework Accelerate -framework Metal -framework Foundation -framew
 
 all: build/ds41-server
 
-build/ds41-server: src/request_gate.hpp src/dual_scheduler.hpp src/safetensors.hpp src/metal_ctx.hpp src/arm64_kernels.h src/engram_hash.hpp src/tokenizer.hpp src/vision.hpp src/engine.hpp src/engine.mm src/server.mm src/tool_draft.hpp src/sampling.hpp src/tokenizer_split.mm src/tokenizer_split.hpp shaders/ds41.metal
+build/ds41-server: src/request_gate.hpp src/dual_scheduler.hpp src/prefill_pair.hpp src/safetensors.hpp src/metal_ctx.hpp src/arm64_kernels.h src/engram_hash.hpp src/tokenizer.hpp src/vision.hpp src/engine.hpp src/engine.mm src/server.mm src/tool_draft.hpp src/sampling.hpp src/tokenizer_split.mm src/tokenizer_split.hpp shaders/ds41.metal
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc src/engine.mm src/server.mm src/tokenizer_split.mm $(LDFLAGS) -o $@
 
 clean:
 	rm -rf build/*
 
-.PHONY: test-queue test-sequences test-disk test-metal test-dual-scheduler
+.PHONY: test-queue test-sequences test-disk test-metal test-dual-scheduler test-prefill-pair
 test-dual-scheduler:
 	mkdir -p build
 	$(CXX) -isysroot "$(DS41_SDK_PATH)" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined tests/dual_scheduler.cpp -Isrc -o build/dual-scheduler-test
@@ -39,6 +39,11 @@ test-sequences:
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc src/engine.mm src/tokenizer_split.mm tests/sequence_swap.mm $(LDFLAGS) -o build/sequence-test
 	./build/sequence-test
+
+test-prefill-pair:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc src/engine.mm src/tokenizer_split.mm tests/prefill_pair.mm $(LDFLAGS) -o build/prefill-pair-test
+	./build/prefill-pair-test
 
 test-disk:
 	mkdir -p build

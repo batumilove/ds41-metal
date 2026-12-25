@@ -581,7 +581,8 @@ static uint64_t dual_profile_key(const ChatReq& r) {
 
 template<class Engine>
 static bool dual_scheduler_enabled(const Engine& eng, bool use_mtp) {
-    return eng.cfg.dual_decode && eng.cfg.yield_prefill && use_mtp && eng.has_mtp &&
+    return (eng.cfg.dual_decode || eng.cfg.batch_decode >= 2) &&
+           eng.cfg.yield_prefill && use_mtp && eng.has_mtp &&
            eng.second_topk && eng.second_rows;
 }
 
@@ -1296,9 +1297,22 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
         return st;
     }
 
-    uint64_t rng = 0x9E3779B97F4A7C15ULL ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+    const bool batch_lane = eng.cfg.batch_decode >= 2 && owner && owner->ticket.lane >= 0;
+    const uint32_t batch_lane_id = batch_lane ? uint32_t(owner->ticket.lane) : 0u;
+    auto snapshot_lane = [&]() -> uint32_t {
+        return (eng.cfg.batch_decode >= 2 && owner && owner->ticket.lane >= 0)
+            ? uint32_t(owner->ticket.lane) : eng.current_lane_id;
+    };
+    uint64_t local_rng = 0x9E3779B97F4A7C15ULL ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
 
-    if (req && req->seed != UINT64_MAX) rng = 0x9E3779B97F4A7C15ULL ^ req->seed;
+    if (req && req->seed != UINT64_MAX) local_rng = 0x9E3779B97F4A7C15ULL ^ req->seed;
+    uint64_t& rng = batch_lane ? eng.lane_sampler[batch_lane_id].rng : local_rng;
+    if (batch_lane) {
+        eng.lane_sampler[batch_lane_id].rng = local_rng;
+        eng.lane_sampler[batch_lane_id].temperature = temperature;
+        eng.lane_sampler[batch_lane_id].top_p = top_p;
+        eng.lane_sampler[batch_lane_id].greedy = temperature <= 1e-4f;
+    }
     const auto opts = req ? req->profile : DraftSettings{};
     auto configure = [&] {
         eng.mtl.mma_from=opts.mma;
@@ -1317,7 +1331,8 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
     };
     configure();
     eng.active_count=0;
-    eng.kv_disk_last=0;
+    if (eng.cfg.batch_decode >= 2) eng.set_lane_disk_last(snapshot_lane(), 0);
+    else eng.kv_disk_last=0;
     use_mtp = use_mtp && opts.mtp;
     use_prefix_cache = use_prefix_cache && opts.cache;
     ToolDraft tool_draft(tok, req, use_mtp && opts.schema);
@@ -1422,11 +1437,20 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
     bool mtp_kv_valid = false;
     uint32_t pos = 0;
     if (eff_prefix_cache) {
-        pos = eng.restore_best_prefix(prompt_ids, mtp_kv_valid, use_mtp && eng.has_mtp, img_sigs_ptr);
+        pos = eng.restore_best_prefix(prompt_ids, mtp_kv_valid, use_mtp && eng.has_mtp, img_sigs_ptr, snapshot_lane());
+        if (eng.gpu_context_failed) {
+            mark_generation_error(st,"encoder_checkpoint_failed");
+            return st;
+        }
         if(!use_mtp)mtp_kv_valid=false;
         st.cached_tokens = (int)pos;
     } else {
-        eng.reset_kv();
+        if (eng.cfg.batch_decode >= 2) eng.reset_lane(snapshot_lane());
+        else eng.reset_kv();
+        if (eng.gpu_context_failed) {
+            mark_generation_error(st,"encoder_checkpoint_failed");
+            return st;
+        }
     }
 
     int32_t next_tok = 0;
@@ -1507,8 +1531,10 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
     // The shared image mask is regenerated on each chunk. Never interrupt
     // the vision encoder, a verification tree, rollback, sampler or snapshot.
     auto offer_turn = [&]() {
+        if (eng.gpu_context_failed) return false;
         if (owner && eng.cfg.yield_prefill && !(dual && dual->waiting()) &&
             owner->gate.yield_if_due(owner->ticket, [&]{ return eng.exchange_prefill_sequence(); })) {
+            if (eng.gpu_context_failed) return true;
             configure();
             st.pause_s = owner->ticket.paused_s;
             return true;
@@ -1588,11 +1614,19 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
             else if (seed_mtp) mtp_kv_valid = true;
             pos += chunk;
             if (eff_prefix_cache && !is_last_in_seg && !seg_ced && seg_len>48u) {
-                eng.save_kv_snapshot(prompt_ids, pos, mtp_kv_valid, false, img_sigs_ptr);
+                eng.save_kv_snapshot(prompt_ids, pos, mtp_kv_valid, false, img_sigs_ptr, true, snapshot_lane());
+                if (eng.gpu_context_failed) {
+                    mark_generation_error(st,"encoder_checkpoint_failed");
+                    return st;
+                }
             }
         }
         if (seg.save_snap && pos > 0) {
-            eng.save_kv_snapshot(prompt_ids, pos, mtp_kv_valid, seg.pinned, img_sigs_ptr, seg.disk_ok);
+            eng.save_kv_snapshot(prompt_ids, pos, mtp_kv_valid, seg.pinned, img_sigs_ptr, seg.disk_ok, snapshot_lane());
+            if (eng.gpu_context_failed) {
+                mark_generation_error(st,"encoder_checkpoint_failed");
+                return st;
+            }
         }
     }
     if (pos < total_prompt) {
@@ -1944,13 +1978,30 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
     float alt_cal_den[3] = {4.0f, 4.0f, 4.0f};
     uint32_t tree_tries = 0, tree_hits = 0, tree_bg_hits = 0;
 
-    if (owner && dual && use_mtp && eng.has_mtp && eng.cfg.yield_prefill)
+    if (eng.gpu_context_failed) {
+        mark_generation_error(st,"encoder_checkpoint_failed");
+        return st;
+    }
+    if (owner && dual && use_mtp && eng.has_mtp && eng.cfg.yield_prefill) {
         owner->ticket.decoding = true;
-    auto finish_turn = [&]() {
+        if (eng.cfg.batch_decode >= 2) {
+            owner->gate.join_decode(owner->ticket);
+            if (eng.gpu_context_failed) {
+                mark_generation_error(st,"output_projection_failed");
+                return st;
+            }
+        }
+    }
+    auto finish_turn = [&]() -> bool {
         if (dual && owner && dual->waiting()) {
             dual->finish_turn(eng, *owner);
             configure();
+            if (eng.gpu_context_failed) {
+                mark_generation_error(st,"output_projection_failed");
+                return false;
+            }
         }
+        return true;
     };
     bool allow_tree = opts.sample_tree > 0 || (greedy && opts.sample_tree == 0);
     while (keep_going && st.completion_tokens < max_tokens && pos + 14 < eng.cfg.max_seq_len) {
@@ -2424,6 +2475,10 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
                     // scratch state which a sequence exchange invalidates.
                     eng.radius113 = 0.f;
                     dual_step = dual->begin(eng, *owner, verify_in, M_ver, pos_before);
+                    if (eng.gpu_context_failed) {
+                        mark_generation_error(st,"output_projection_failed");
+                        return st;
+                    }
                     if (stopped()) return st;
                     if (dual_step.role == DualPairStep::Failed) {
                         mark_generation_error(st,"paired_verification_failed");
@@ -2609,7 +2664,7 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
                 // A terminal request releases the gate after finalizing its
                 // own output. Don't park it again for another peer step.
                 if (!cont) break;
-                finish_turn();
+                if (!finish_turn()) return st;
                 continue;
             }
         }
@@ -2636,7 +2691,7 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
         pending_reject=0;
         pending_mh_cnt = 0; // already seeded mtp_kv_caches in forward()!
         if (!emit_tok(next_tok)) break;
-        finish_turn();
+        if (!finish_turn()) return st;
     }
 
     if (stopped()) return st;
@@ -2685,7 +2740,11 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
     // Never cache a degenerate repetition-loop tail into the KV pool.
     if (use_prefix_cache && !st.cancelled && st.error_code.empty() && !loop_broken && history.size() == size_t(pos) && pos > prompt_ids.size()) {
         if (use_mtp && eng.has_mtp && pending_mh_cnt) eng.flush_mtp(pending_mh_cnt,pending_mh_base);
-        eng.save_kv_snapshot(history, pos, mtp_kv_valid, false, img_sigs_ptr);
+        eng.save_kv_snapshot(history, pos, mtp_kv_valid, false, img_sigs_ptr, true, snapshot_lane());
+        if (eng.gpu_context_failed) {
+            mark_generation_error(st,"output_projection_failed");
+            return st;
+        }
     }
 
     st.decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
@@ -3183,6 +3242,7 @@ int main(int argc, char** argv) {
                             "  --num-layers <N>       Override layer count (default: 40)\n"
                             "  --no-mtp               Disable DSpark MTP speculative decoding\n"
                             "  --dual-decode          Enable exact two-stream target verification and compatible request pairing\n"
+                            "  --batch-decode <N>     M1 continuous decode lanes: 2 enables B=2 resident lanes, <=1 disables (default 0)\n"
                             "  --no-prefill-yield      Disable time sharing of text prefill and decode\n"
                             "  --no-ced               Disable CED prefill skip\n"
                             "  --incremental-tokenize Reuse cached prefix tokenization for appended prompts (default: off)\n"
@@ -3211,6 +3271,18 @@ int main(int argc, char** argv) {
             else if (a == "--kv-cold-after-s" && i + 1 < argc) cfg.kv_cold_after_s = uint32_t(std::max(0, std::atoi(argv[++i])));
             else if (a == "--no-mtp") { use_mtp = false; cfg.load_mtp = false; }
             else if (a == "--dual-decode") cfg.dual_decode = true;
+            else if (a == "--batch-decode" && i + 1 < argc) {
+                const int n = std::atoi(argv[++i]);
+                if (n < 0 || n > 2) {
+                    std::fprintf(stderr, "--batch-decode %d is not supported (M1 supports 0, 1 or 2; B=4 is deferred to M3)\n", n);
+                    return 1;
+                }
+                cfg.batch_decode = uint32_t(n);
+            }
+            else if (a == "--batch-decode") {
+                std::fprintf(stderr, "--batch-decode requires a lane count (0, 1 or 2)\n");
+                return 1;
+            }
             else if (a == "--no-prefill-yield") cfg.yield_prefill = false;
             else if (a == "--no-ced") cfg.ced_prefill = false;
             else if (a == "--incremental-tokenize") incremental_tokenize = true;
@@ -3361,13 +3433,17 @@ int main(int argc, char** argv) {
         const bool pair_enabled = dual_scheduler_enabled(eng, use_mtp);
         std::printf("ds41-metal server ready on http://%s:%d (layers=%d, mtp=%d, ced=%d, max_seq=%u, auth=%d, dual_primitive=%d, dual_scheduler=%s)\n",
                     host.c_str(), port, cfg.num_layers, int(eng.has_mtp && use_mtp), int(cfg.ced_prefill),
-                    cfg.max_seq_len, int(!api_key.empty()), int(cfg.dual_decode && eng.second_topk && eng.second_rows),
+                    cfg.max_seq_len, int(!api_key.empty()), int((cfg.dual_decode || cfg.batch_decode >= 2) && eng.second_topk && eng.second_rows),
                     pair_enabled ? "paired-compatible" : "serial");
+        if (cfg.batch_decode >= 2)
+            std::printf("batch-decode=%u lanes=%u\n", cfg.batch_decode, cfg.batch_decode >= 2 ? 2u : 0u);
         std::fflush(stdout);
 
         std::signal(SIGPIPE, SIG_IGN);
 
-        ds41::RequestGate infer_gate;
+        ds41::RequestGate infer_gate(std::chrono::seconds(12), std::chrono::seconds(120),
+                                     std::chrono::seconds(4), 15.0, 5.0,
+                                     cfg.batch_decode >= 2 ? 2u : 0u);
         DualPairCoordinator dual_coordinator;
 
         // Keep the 296 GB MTLResidencySet hot in AGX GPU page tables across idle gaps (>10s idle otherwise incurs a ~3.2s re-wire stall).
@@ -3485,6 +3561,12 @@ int main(int argc, char** argv) {
                     if (!json.empty() && json.back() == '}') json.pop_back();
                     json += ",\"dual_paired\":" + std::to_string(dual_coordinator.paired_count()) +
                             ",\"dual_declined\":" + std::to_string(dual_coordinator.declined_count()) + "}";
+                    if (cfg.batch_decode >= 2) {
+                        json.pop_back();
+                        json += ",\"batch_decode\":" + std::to_string(cfg.batch_decode) +
+                                ",\"dual_isolated\":" + std::to_string(dual_coordinator.isolated_count()) +
+                                ",\"lane_capacity\":" + std::to_string(infer_gate.decode_lane_capacity()) + "}";
+                    }
                     client.send("HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
                                 "Content-Type: application/json\r\nContent-Length: " +
                                 std::to_string(json.size()) + "\r\n\r\n" + json);

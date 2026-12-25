@@ -9,7 +9,7 @@ import re
 def read(path):
     if not __debug__:
         raise RuntimeError('Assertions required')
-    lines = Path(path).read_text().splitlines()
+    lines = [l for l in Path(path).read_text().splitlines() if not l.startswith('[engram]')]
     start, = [i for i,s in enumerate(lines) if s.startswith('TEST ')]
     layers,count,seed=map(int,re.fullmatch(r'TEST layers=(\d+) count=(\d+) seed=(\d+)',lines[start]).groups())
     assert layers in (4,40) and 12<=count<=128 and seed>0

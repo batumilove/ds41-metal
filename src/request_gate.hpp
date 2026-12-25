@@ -37,6 +37,7 @@ public:
         uint64_t dual_key = 0;
         bool fleet = false;
         bool refused = false;
+        int lane = -1;
         Time arrived{};
         Time started{};
         Time slice{};
@@ -81,6 +82,9 @@ private:
     Ticket* active = nullptr;
     Ticket* suspended = nullptr;
     Ticket* reserved = nullptr;
+    unsigned lane_capacity = 0;
+    Ticket* lane_owner[2] = {nullptr, nullptr};
+    int idle_lane = 0;
     unsigned finishing = 0;
     bool maintenance = false;
     std::atomic<unsigned> eligible_waiting{0};
@@ -141,6 +145,26 @@ private:
             if (t.guest_eligible) eligible_waiting.fetch_sub(1, std::memory_order_relaxed);
         }
     }
+    int assign_lane_locked(Ticket& t) {
+        if (lane_capacity < 2) return -1;
+        if (t.lane >= 0 && t.lane < 2 && lane_owner[t.lane] == &t) return t.lane;
+        t.lane = -1;
+        int free = -1;
+        const bool none_used = !lane_owner[0] && !lane_owner[1];
+        if (none_used) free = (idle_lane >= 0 && idle_lane < 2) ? idle_lane : 0;
+        else for (int i = 0; i < 2; ++i) if (!lane_owner[i]) { free = i; break; }
+        if (free < 0) return -1;
+        t.lane = free;
+        lane_owner[free] = &t;
+        return free;
+    }
+    void leave_lane_locked(Ticket& t) {
+        if (t.lane >= 0 && t.lane < 2 && lane_owner[t.lane] == &t) {
+            lane_owner[t.lane] = nullptr;
+            idle_lane = t.lane;
+        }
+        t.lane = -1;
+    }
     void resume() {
         active = suspended;
         suspended = nullptr;
@@ -151,6 +175,7 @@ private:
     }
     void return_slot(Ticket& t) {
         if (active != &t) std::abort();
+        leave_lane_locked(t);
         state(Clock::now());
         resume();
     }
@@ -170,8 +195,10 @@ public:
     explicit RequestGate(Duration starvation_limit = std::chrono::seconds(12),
                          Duration recovery = std::chrono::seconds(120),
                          Duration slice = std::chrono::seconds(4),
-                         double high = 15, double low = 5)
-        : age(starvation_limit), recover(recovery), quantum(slice), high_s(high), low_s(low) {}
+                         double high = 15, double low = 5,
+                         unsigned decode_lanes = 0)
+        : lane_capacity(std::min(decode_lanes, 2u)),
+          age(starvation_limit), recover(recovery), quantum(slice), high_s(high), low_s(low) {}
     bool acquire(Ticket& t, const std::function<bool()>& abort = {}) {
         std::unique_lock<std::mutex> lk(mu);
         t.arrived = Clock::now();
@@ -188,7 +215,7 @@ public:
             if (abort && abort()) {
                 ++cancelled;
                 remove(t);
-                if (reserved == &t) resume();
+                if (reserved == &t) { leave_lane_locked(t); resume(); }
                 else {
                     if (!active && pending.empty()) idle_since = Clock::now();
                     cv.notify_all();
@@ -203,6 +230,7 @@ public:
                 t.started = t.slice = now;
                 t.paired = suspended != nullptr;
                 if (t.paired) ++handoffs;
+                assign_lane_locked(t);
                 t.wait_s = seconds(now-t.arrived);
                 waits.push_back(t.wait_s);
                 if (waits.size() > 10) waits.pop_front();
@@ -273,6 +301,7 @@ public:
             if (t.dual_eligible && t.decoding && begin-t.slice < budget(t) &&
                 !compatible(t,*p)) return false;
             reserved = p;
+            if (lane_capacity >= 2 && p->lane < 0) assign_lane_locked(*p);
         }
         suspend(lk, t, begin);
         return true;
@@ -298,6 +327,22 @@ public:
         if ((initial || yielded) && !exchange()) std::abort();
         return yielded;
     }
+    // Explicit resident lane slots for the B=2 decode scheduler. Slots are
+    // assigned when a ticket joins the resident set at a decode boundary and
+    // released when it leaves in finish_inference/release. join_decode is
+    // idempotent for an already resident ticket.
+    int join_decode(Ticket& t) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (lane_capacity < 2) return -1;
+        if (t.lane >= 0 && t.lane < 2 && lane_owner[t.lane] == &t) return t.lane;
+        if (active != &t && suspended != &t && reserved != &t) return -1;
+        return assign_lane_locked(t);
+    }
+    void leave_decode(Ticket& t) {
+        std::lock_guard<std::mutex> lk(mu);
+        leave_lane_locked(t);
+    }
+    unsigned decode_lane_capacity() const { return lane_capacity; }
     Status status() {
         std::lock_guard<std::mutex> lk(mu);
         return state(Clock::now());

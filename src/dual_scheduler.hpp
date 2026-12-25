@@ -22,10 +22,12 @@ class DualPairCoordinator {
         uint32_t pos, width;
         std::array<int32_t, 12> tokens{};
         DualPairStep result{};
+        int lane = -1;
     };
     std::optional<Proposal> pending;
     std::atomic<uint64_t> paired_steps{0};
     std::atomic<uint64_t> declined_steps{0};
+    std::atomic<uint64_t> isolated_failures{0};
 
     template<class Engine>
     static bool handoff(Engine& eng, ds41::GateGuard& guard) {
@@ -43,7 +45,8 @@ public:
     DualPairStep begin(Engine& eng, ds41::GateGuard& guard,
                        const int32_t* tokens, uint32_t width, uint32_t pos) {
         const auto& t = guard.ticket;
-        if (!eng.cfg.dual_decode || !t.paired || !t.dual_eligible || !t.decoding ||
+        if (!(eng.cfg.dual_decode || eng.cfg.batch_decode >= 2) ||
+            !t.paired || !t.dual_eligible || !t.decoding ||
             !tokens || width < 2 || width > 12) return {};
 
         if (!pending) {
@@ -52,6 +55,7 @@ public:
             // resident decoder can take this turn. A peer still doing
             // prefill keeps the ordinary time slice.
             pending.emplace(Proposal{pos, width});
+            pending->lane = t.lane;
             std::copy_n(tokens, width, pending->tokens.begin());
             const bool offered = handoff(eng, guard);
             const auto result = pending->result;
@@ -70,7 +74,27 @@ public:
         double ms = 0;
         const int32_t rc = eng.paired(both.data(), total, pos, width, pending->pos, &ms);
         if (rc == -1) return {}; // Preflight declined, both histories are intact.
+        const bool batch = eng.cfg.batch_decode >= 2;
         if (rc < 0) {
+            if (batch && (rc == -3 || rc == -4)) {
+                // Only one lane failed or partially wrote its KV. Reset that
+                // lane before it can sample or save; the other lane's rows
+                // are complete and it continues with its own suffix.
+                if (rc == -3) {
+                    if (t.lane >= 0) eng.reset_lane(uint32_t(t.lane));
+                    pending->result = {DualPairStep::First, width, ms};
+                    ++isolated_failures;
+                    return {DualPairStep::Failed};
+                }
+                if (pending->lane >= 0) eng.reset_lane(uint32_t(pending->lane));
+                pending->result = {DualPairStep::Failed};
+                ++isolated_failures;
+                return {DualPairStep::Second, 0, ms};
+            }
+            if (batch) {
+                if (t.lane >= 0) eng.reset_lane(uint32_t(t.lane));
+                if (pending->lane >= 0) eng.reset_lane(uint32_t(pending->lane));
+            }
             // Missing history or partial KV writes make a retry unsafe.
             // Both requests stop before sampling or saving a snapshot.
             pending->result = {DualPairStep::Failed};
@@ -91,4 +115,5 @@ public:
 
     uint64_t paired_count() const { return paired_steps.load(std::memory_order_relaxed); }
     uint64_t declined_count() const { return declined_steps.load(std::memory_order_relaxed); }
+    uint64_t isolated_count() const { return isolated_failures.load(std::memory_order_relaxed); }
 };

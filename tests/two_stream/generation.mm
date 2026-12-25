@@ -49,6 +49,7 @@ struct Scripted : ds41::DS41Engine {
     Tokens script[2];
     unsigned odd[2]{}, batches=0;
     bool sample, fail_batch=false;
+    int fail_lane=0; // 0: both fail (-2), 1: this lane id failed (-3/-4)
     int half_close_fd=-1;
     explicit Scripted(bool sampled) : sample(sampled) {
         cfg.dual_decode = has_mtp = true;
@@ -147,7 +148,11 @@ struct Scripted : ds41::DS41Engine {
         // Simulate a peer EOF while both sequences are in a shared pass.
         // Keep its read side open to observe how the handler terminates.
         if (half_close_fd>=0 && batches==3) assert(!::shutdown(half_close_fd, SHUT_WR));
-        if (fail_batch && batches==3) return -2; // Both histories have changed.
+        if (fail_batch && batches==3) {
+            if (fail_lane == 1) return -3; // current/runner lane failed
+            if (fail_lane == 2) return -4; // parked/proposer lane failed
+            return -2; // Both histories have changed.
+        }
         *ms=0;
         return static_cast<int32_t*>(b_argmax.contents)[n-1];
     }
@@ -205,9 +210,11 @@ struct Trace {
 enum CacheMode { Cold, FollowUp, Replay };
 
 static void exercise(const ds41::BPETokenizer& tok, float temp, int cancel, bool fail=false,
-                     CacheMode cache=Cold) {
+                     CacheMode cache=Cold, bool batch=false, int fail_lane=0) {
     Scripted e(temp>0);
-    Gate gate(12s,120s,60s);
+    e.cfg.dual_decode = !batch;
+    e.cfg.batch_decode = batch ? 2u : 0u;
+    Gate gate(12s,120s,60s,15.0,5.0,batch?2u:0u);
     DualPairCoordinator coord;
     ChatReq req[2]={request(0,temp),request(1,temp)};
     auto sample = [&](int lane, Trace& result, ds41::GateGuard& g, bool paired) {
@@ -235,6 +242,7 @@ static void exercise(const ds41::BPETokenizer& tok, float temp, int cancel, bool
     assert(e.batches==0);
     e.odd[0]=e.odd[1]=0;
     e.fail_batch=fail;
+    e.fail_lane=fail_lane;
     std::thread guest;
     {
         ds41::GateGuard a(gate,true,true,false,{},true,dual_profile_key(req[0]));
@@ -252,7 +260,8 @@ static void exercise(const ds41::BPETokenizer& tok, float temp, int cancel, bool
     guest.join();
     auto st=gate.status();
     assert(!st.active && !st.paused && !st.queued && !coord.waiting());
-    assert(st.cancelled==unsigned(cancel>=0) && st.errors==(fail?2u:0u));
+    const bool isolate = fail && batch && fail_lane != 0;
+    assert(st.cancelled==unsigned(cancel>=0) && st.errors==(fail ? (isolate?1u:2u) : 0u));
     assert(st.finished+st.cancelled+st.errors==4);
     assert(e.batches==coord.paired_count()+unsigned(fail));
     if (cache==Replay) assert(!e.batches);
@@ -263,9 +272,15 @@ static void exercise(const ds41::BPETokenizer& tok, float temp, int cancel, bool
         assert(unsigned(result.st.cached_tokens)==(cache!=Cold ? prompt_len[lane]-1 : 0));
         if (fail) {
             assert(e.batches==3 && coord.paired_count()==2);
-            assert(result.st.error_code=="paired_verification_failed" &&
-                   result.st.finish_reason=="error" && result.st.tool_calls.empty());
-            assert(chat_model_error_sse(result.st).find("server_error")!=std::string::npos);
+            if (isolate && result.st.error_code.empty()) {
+                // The healthy lane finished its own request normally.
+                result.compare(serial[lane],lane);
+            } else {
+                assert(result.st.error_code=="paired_verification_failed" &&
+                       result.st.finish_reason=="error" && result.st.tool_calls.empty());
+                assert(chat_model_error_sse(result.st).find("server_error")!=std::string::npos);
+            }
+            if (isolate) assert(coord.isolated_count()==1);
             // A fresh request must not inherit a discarded proposal or KV.
             Trace next;
             ds41::GateGuard g(gate,true,true,false,{});
@@ -279,8 +294,8 @@ static void exercise(const ds41::BPETokenizer& tok, float temp, int cancel, bool
             else assert(result.st.decode_pause_s>0 && e.odd[lane]);
         }
     }
-    std::printf("generation parity temp=%.2f cancelled=%d injected_failure=%d cache=%d batches=%u odd-rollbacks=%u,%u\n",
-                temp,cancel,int(fail),int(cache),e.batches,e.odd[0],e.odd[1]);
+    std::printf("generation parity temp=%.2f batch=%d cancelled=%d injected_failure=%d cache=%d batches=%u odd-rollbacks=%u,%u\n",
+                temp,int(batch),cancel,int(fail),int(cache),e.batches,e.odd[0],e.odd[1]);
 }
 
 #include "http_handler.inc"
@@ -305,6 +320,14 @@ int main() {
         exercise(tok,1.f,-1,true);
         exercise(tok,1.f,-1,false,FollowUp);
         exercise(tok,1.f,-1,false,Replay);
+        exercise(tok,0.f,-1,false,Cold,true);
+        exercise(tok,1.f,-1,false,Cold,true);
+        exercise(tok,1.f,0,false,Cold,true);
+        exercise(tok,1.f,1,false,Cold,true);
+        exercise(tok,1.f,-1,true,Cold,true,1);
+        exercise(tok,1.f,-1,true,Cold,true,2);
+        exercise(tok,1.f,-1,false,FollowUp,true);
+        exercise(tok,1.f,-1,false,Replay,true);
         test_stream_buffer();
         const auto ready=test_http(tok,true,true);
         test_http(tok,true,false);

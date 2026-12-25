@@ -5004,7 +5004,7 @@ bool DS41Engine::init(const EngineConfig& config) {
     b_active_map    = mtl.alloc_shared(129280ull*4);
     b_img_mask      = mtl.alloc_shared(size_t(MC));
     b_dummy         = mtl.alloc_private_rw(256);
-    if (cfg.dual_decode) {
+    if (cfg.dual_decode || cfg.batch_decode >= 2) {
         // These buffers hold the second lane's index-topk and packed residual
         // rows. Use optional Metal allocations here so a preparation flag can
         // fall back to the serial scheduler instead of aborting init().
@@ -5199,6 +5199,60 @@ bool DS41Engine::exchange_prefill_sequence() {
     radius113 = 0;
     short113 = 0;
     scoresIndexed = failed113 = false;
+    current_lane_id ^= 1u;
+    return true;
+}
+
+uint32_t DS41Engine::lane_disk_last(uint32_t lane_id) const {
+    if (lane_id == current_lane_id) return kv_disk_last;
+    if (lane_id == (current_lane_id ^ 1u)) return spare.disk_tokens;
+    return 0;
+}
+
+void DS41Engine::set_lane_disk_last(uint32_t lane_id, uint32_t value) {
+    if (lane_id == current_lane_id) kv_disk_last = value;
+    else if (lane_id == (current_lane_id ^ 1u)) spare.disk_tokens = value;
+}
+
+bool DS41Engine::select_lane(uint32_t lane_id) {
+    if (lane_id >= 2u) return false;
+    if (lane_id == current_lane_id) return true;
+    return exchange_prefill_sequence();
+}
+
+bool DS41Engine::reset_lane(uint32_t lane_id) {
+    if (lane_id >= 2u || gpu_inflight_lanes.load(std::memory_order_acquire)) return false;
+    if (lane_id == current_lane_id) {
+        reset_kv();
+        radius113 = 0;
+        short113 = 0;
+        scoresIndexed = failed113 = false;
+        active_count = 0;
+        discarded66 = 0;
+        wrong107 = -1;
+        kv_disk_last = 0;
+        return true;
+    }
+    // Parked spare lane: clear its sequence state in place without swapping
+    // the working buffers or touching the currently selected lane.
+    if (spare.disabled) return false;
+    spare.live.clear();
+    spare.seq.clear();
+    for (auto& c : spare.kv) {
+        if (c.win_kv) std::memset([c.win_kv contents], 0, [c.win_kv length]);
+        if (c.comp_kv_st) std::memset([c.comp_kv_st contents], 0, [c.comp_kv_st length]);
+        if (c.comp_sc_st) {
+            float* p = (float*)[c.comp_sc_st contents];
+            for (int j = 0; j < 512; ++j) p[j] = -1e30f;
+        }
+    }
+    for (auto& c : spare.mtp)
+        if (c.win_kv) std::memset([c.win_kv contents], 0, [c.win_kv length]);
+    spare.active_count = 0;
+    spare.discarded = 0;
+    spare.wrong = -1;
+    spare.projected = false;
+    spare.disk_tokens = 0;
     return true;
 }
 
@@ -5925,6 +5979,7 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                             uint32_t trunk_len, uint32_t leaf_depth,
                             const std::function<bool()>& encoder_checkpoint) {
     @autoreleasepool {
+        GpuLaneBusy lane_busy(gpu_inflight_lanes, 1u << (current_lane_id & 1u));
         auto t0 = std::chrono::steady_clock::now();
         // All target verification and one-token decode passes must use
         // these reductions. Prefill and DSpark retain their own paths.
@@ -7563,9 +7618,16 @@ static bool extract_img_prefix_sigs(const std::vector<ImageSpanSig>* img_sigs, u
 }
 
 void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len, bool mtp_seeded, bool pinned,
-                                  const std::vector<ImageSpanSig>* img_sigs, bool disk_ok) {
+                                  const std::vector<ImageSpanSig>* img_sigs, bool disk_ok, uint32_t lane_id) {
     if (gpu_context_failed) return;
-    if (len == 0 || len > seq.size()) return;
+    if (lane_id >= 2u || len == 0 || len > seq.size()) return;
+    // A snapshot write copies from a lane's live buffers. Never touch a lane
+    // while any lane's GPU work may still reference swapped sequence buffers.
+    if (gpu_inflight_lanes.load(std::memory_order_acquire)) return;
+    const bool lane_current = lane_id == current_lane_id;
+    if (!lane_current && (spare.disabled || spare.kv.empty())) return;
+    auto& lane_kv = lane_current ? kv_caches : spare.kv;
+    auto& lane_mtp = lane_current ? mtp_kv_caches : spare.mtp;
     std::vector<ImageSpanSig> prefix_imgs;
     if (!extract_img_prefix_sigs(img_sigs, len, prefix_imgs)) return;
     @autoreleasepool {
@@ -7575,21 +7637,21 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
         snap.win_kv.resize(size_t(cfg.num_layers) * 256u * 512u);
         for (int i = 0; i < cfg.num_layers; ++i) {
             std::memcpy(snap.win_kv.data() + size_t(i) * 256u * 512u,
-                        [kv_caches[i].win_kv contents], 256u * 512u * 2u);
+                        [lane_kv[i].win_kv contents], 256u * 512u * 2u);
         }
         snap.has_mtp_kv = (has_mtp && mtp_seeded);
         if (snap.has_mtp_kv) {
             snap.mtp_win_kv.resize(3u * 256u * 512u);
             for (int s = 0; s < 3; ++s) {
                 std::memcpy(snap.mtp_win_kv.data() + size_t(s) * 256u * 512u,
-                            [mtp_kv_caches[s].win_kv contents], 256u * 512u * 2u);
+                            [lane_mtp[s].win_kv contents], 256u * 512u * 2u);
             }
         }
         static const int r2_layers[3] = {2, 8, 14};
         for (int r = 0; r < 3; ++r) {
-            if (r2_layers[r] < cfg.num_layers && kv_caches[r2_layers[r]].comp_kv_st) {
-                std::memcpy(snap.r2_kv_st[r], [kv_caches[r2_layers[r]].comp_kv_st contents], 512u * 4u);
-                std::memcpy(snap.r2_sc_st[r], [kv_caches[r2_layers[r]].comp_sc_st contents], 512u * 4u);
+            if (r2_layers[r] < cfg.num_layers && lane_kv[r2_layers[r]].comp_kv_st) {
+                std::memcpy(snap.r2_kv_st[r], [lane_kv[r2_layers[r]].comp_kv_st contents], 512u * 4u);
+                std::memcpy(snap.r2_sc_st[r], [lane_kv[r2_layers[r]].comp_sc_st contents], 512u * 4u);
             }
         }
         // Full GPU-to-GPU blit of comp_kv + idx_k for all 4 KV source layers (survives interleaved requests!)
@@ -7608,8 +7670,8 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
             snap.idx_k[s]   = [mtl.device newBufferWithLength:ib options:MTLResourceStorageModePrivate];
             snap.comp_kv_bytes[s] = kb;
             snap.idx_k_bytes[s]   = ib;
-            [blit copyFromBuffer:kv_caches[l].comp_kv sourceOffset:0 toBuffer:snap.comp_kv[s] destinationOffset:0 size:kb];
-            [blit copyFromBuffer:kv_caches[l].idx_k   sourceOffset:0 toBuffer:snap.idx_k[s]   destinationOffset:0 size:ib];
+            [blit copyFromBuffer:lane_kv[l].comp_kv sourceOffset:0 toBuffer:snap.comp_kv[s] destinationOffset:0 size:kb];
+            [blit copyFromBuffer:lane_kv[l].idx_k   sourceOffset:0 toBuffer:snap.idx_k[s]   destinationOffset:0 size:ib];
             did_blit = true;
         }
         [blit endEncoding];
@@ -7712,12 +7774,17 @@ uint32_t DS41Engine::find_longest_common_prefix(const std::vector<int32_t>& prom
 }
 
 uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids, bool& out_mtp_seeded, bool need_mtp,
-                                         const std::vector<ImageSpanSig>* img_sigs) {
+                                         const std::vector<ImageSpanSig>* img_sigs, uint32_t lane_id) {
     out_mtp_seeded = false;
     if (gpu_context_failed) return 0;
+    if (lane_id >= 2u || gpu_inflight_lanes.load(std::memory_order_acquire)) return 0;
+    const bool lane_current = lane_id == current_lane_id;
+    if (!lane_current && (spare.disabled || spare.kv.empty())) return 0;
+    auto& lane_kv = lane_current ? kv_caches : spare.kv;
+    auto& lane_mtp = lane_current ? mtp_kv_caches : spare.mtp;
     int best_idx = -1;
     uint32_t best_len = 0;
-    kv_disk_last = 0;
+    set_lane_disk_last(lane_id, 0);
     std::vector<ImageSpanSig> prefix_imgs;
     for (int idx = 0; idx < (int)kv_snapshots.size(); ++idx) {
         const auto& s = kv_snapshots[idx];
@@ -7743,8 +7810,8 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
         if (!kv_disk_find(prompt_ids, min_len, max_len, need_mtp, match)) return false;
         KVSnapshot loaded;
         KvReadFailure failure;
-        if (!kv_disk_load(match, loaded, failure)) {
-            kv_disk_last = 0;
+        if (!kv_disk_load(match, loaded, failure, lane_id)) {
+            set_lane_disk_last(lane_id, 0);
             if (failure.code != KvReadFailure::None) kv_disk_drop(match, failure);
             return false;
         }
@@ -7753,7 +7820,7 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
             !std::equal(loaded.tokens.begin(), loaded.tokens.end(), prompt_ids.begin()) ||
             (need_mtp && !loaded.has_mtp_kv && prompt_ids.size() - L < 129u) ||
             !extract_img_prefix_sigs(img_sigs, L, prefix_imgs) || prefix_imgs != loaded.img_sigs) {
-            kv_disk_last = 0;
+            set_lane_disk_last(lane_id, 0);
             return false;
         }
         kv_snapshots.push_back(std::move(loaded));
@@ -7764,7 +7831,8 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
     };
     if (best_idx < 0) {
         if (!try_disk(1u)) {
-            reset_kv();
+            if (lane_current) reset_kv();
+            else reset_lane(lane_id);
             return 0;
         }
     } else {
@@ -7781,21 +7849,21 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
         kv_snapshots[size_t(best_idx)].used = kv_now_s();
         const auto& snap = kv_snapshots[best_idx];
         for (int i = 0; i < cfg.num_layers; ++i) {
-            std::memcpy([kv_caches[i].win_kv contents],
+            std::memcpy([lane_kv[i].win_kv contents],
                         snap.win_kv.data() + size_t(i) * 256u * 512u, 256u * 512u * 2u);
         }
         if (snap.has_mtp_kv && has_mtp) {
             for (int s = 0; s < 3; ++s) {
-                std::memcpy([mtp_kv_caches[s].win_kv contents],
+                std::memcpy([lane_mtp[s].win_kv contents],
                             snap.mtp_win_kv.data() + size_t(s) * 256u * 512u, 256u * 512u * 2u);
             }
             out_mtp_seeded = true;
         }
         static const int r2_layers[3] = {2, 8, 14};
         for (int r = 0; r < 3; ++r) {
-            if (r2_layers[r] < cfg.num_layers && kv_caches[r2_layers[r]].comp_kv_st) {
-                std::memcpy([kv_caches[r2_layers[r]].comp_kv_st contents], snap.r2_kv_st[r], 512u * 4u);
-                std::memcpy([kv_caches[r2_layers[r]].comp_sc_st contents], snap.r2_sc_st[r], 512u * 4u);
+            if (r2_layers[r] < cfg.num_layers && lane_kv[r2_layers[r]].comp_kv_st) {
+                std::memcpy([lane_kv[r2_layers[r]].comp_kv_st contents], snap.r2_kv_st[r], 512u * 4u);
+                std::memcpy([lane_kv[r2_layers[r]].comp_sc_st contents], snap.r2_sc_st[r], 512u * 4u);
             }
         }
         static const int kv_src_layers[4] = {2, 8, 14, 20};
@@ -7806,8 +7874,8 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
             int l = kv_src_layers[s];
             if (l >= cfg.num_layers || !layers[l].is_kv_source) continue;
             if (snap.comp_kv[s] != nil && snap.comp_kv_bytes[s] > 0) {
-                [blit copyFromBuffer:snap.comp_kv[s] sourceOffset:0 toBuffer:kv_caches[l].comp_kv destinationOffset:0 size:snap.comp_kv_bytes[s]];
-                [blit copyFromBuffer:snap.idx_k[s]   sourceOffset:0 toBuffer:kv_caches[l].idx_k   destinationOffset:0 size:snap.idx_k_bytes[s]];
+                [blit copyFromBuffer:snap.comp_kv[s] sourceOffset:0 toBuffer:lane_kv[l].comp_kv destinationOffset:0 size:snap.comp_kv_bytes[s]];
+                [blit copyFromBuffer:snap.idx_k[s]   sourceOffset:0 toBuffer:lane_kv[l].idx_k   destinationOffset:0 size:snap.idx_k_bytes[s]];
                 did_blit = true;
             }
         }
@@ -7817,10 +7885,23 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
             if (!check_cb_done(cb, "restore blit")) return 0;
         }
 
-        live_tokens = snap.tokens;
-        wait_engram_prefetch();
-        engram.reset();
-        engram.update_tokens(snap.tokens.data(), best_len, 0);
+        if (lane_current) {
+            live_tokens = snap.tokens;
+            wait_engram_prefetch();
+            engram.reset();
+            engram.update_tokens(snap.tokens.data(), best_len, 0);
+        } else {
+            spare.live = snap.tokens;
+            wait_engram_prefetch();
+            engram.seq_cache.swap(spare.seq);
+            engram.reset();
+            engram.update_tokens(snap.tokens.data(), best_len, 0);
+            engram.seq_cache.swap(spare.seq);
+            spare.projected = false;
+            spare.active_count = 0;
+            spare.discarded = 0;
+            spare.wrong = -1;
+        }
         return best_len;
     }
 }
@@ -7887,6 +7968,7 @@ void DS41Engine::kv_disk_scan_dir(const std::string& dir, bool cold) {
 
 void DS41Engine::kv_disk_init() {
     kv_disk_last = 0;
+    spare.disk_tokens = 0;
     if (kv_disk_queue == nil) kv_disk_queue = [mtl.device newCommandQueue];
     if (cfg.kv_warm_dir.empty()) return;
     std::setvbuf(stdout, nullptr, _IOLBF, 0);   // tier lines must reach the log file at once, in order
@@ -8031,8 +8113,11 @@ id<MTLBuffer> DS41Engine::kv_disk_serialize(const KVSnapshot& snap) const {
     return stage;
 }
 
-bool DS41Engine::kv_disk_store(KVSnapshot& snap, bool wait) {
-    if (!kv_disk_on || snap.tokens.empty() || !snap.img_sigs.empty()) return false;
+bool DS41Engine::kv_disk_store(KVSnapshot& snap, bool wait, uint32_t lane_id) {
+    // Disk entries are token-keyed and shared across lanes (pinned prefixes
+    // stay shared). The explicit lane id validates the lane namespace; it
+    // never mutates the other lane's live KV.
+    if (lane_id >= 2u || !kv_disk_on || snap.tokens.empty() || !snap.img_sigs.empty()) return false;
     if (uint64_t(snap.tokens.size()) >= cfg.max_seq_len) return false;
     if (!snap.disk_path.empty()) return true;
     const std::string name = kv_hex(kv_tokens_hash(snap.tokens)) + "-" + std::to_string(snap.tokens.size()) + ".kv";
@@ -8161,9 +8246,10 @@ bool DS41Engine::kv_disk_store(KVSnapshot& snap, bool wait) {
     return true;
 }
 
-bool DS41Engine::kv_disk_load(const KvDiskEntry& e, KVSnapshot& snap, KvReadFailure& failure) {
+bool DS41Engine::kv_disk_load(const KvDiskEntry& e, KVSnapshot& snap, KvReadFailure& failure, uint32_t lane_id) {
     failure = {};
-    kv_disk_last = 0;
+    if (lane_id >= 2u) { failure.code = KvReadFailure::Invalid; return false; }
+    set_lane_disk_last(lane_id, 0);
     const int fd = ::open(e.path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
         if (errno == ENOENT) failure.code = KvReadFailure::Missing;
@@ -8246,7 +8332,7 @@ bool DS41Engine::kv_disk_load(const KvDiskEntry& e, KVSnapshot& snap, KvReadFail
     snap.pinned = e.pinned;
     snap.disk_path = e.path;
     snap.used = kv_now_s();
-    kv_disk_last = h.n_tokens;
+    set_lane_disk_last(lane_id, h.n_tokens);
     ::futimens(fd, nullptr);
     {
         std::lock_guard<std::mutex> lk(kv_disk_mu);
@@ -8463,6 +8549,12 @@ namespace ds41 {
 int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_pos,
                    uint32_t split, uint32_t other_start, double* gpu_ms_out) {
     @autoreleasepool {
+        GpuLaneBusy lane_busy(gpu_inflight_lanes, 3u);
+        if (gpu_context_failed) {
+            failed113 = true;
+            mtl.ordered = false;
+            return -2;
+        }
         if (!split || split>=M || M>12 || M>cfg.max_chunk || !has_mtp || !cfg.load_lm_head ||
             spare.kv.size()!=kv_caches.size() || !spare.hidden || !spare.mtp_x ||
             !b_main_hidden || !b_mtp_main_x || start_pos>=cfg.max_seq_len ||
@@ -8472,9 +8564,12 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
             return -1;
         // A gap cannot be recovered by ordinary forward(), which would
         // fill missing history with padding. Reject before changing either lane.
-        if (live_tokens.size()<start_pos || spare.live.size()<other_start ||
-            engram.seq_cache.size()<start_pos || spare.seq.size()<other_start)
-            return -2;
+        const bool lane0_gap = live_tokens.size()<start_pos || engram.seq_cache.size()<start_pos;
+        const bool lane1_gap = spare.live.size()<other_start || spare.seq.size()<other_start;
+        if (lane0_gap || lane1_gap) {
+            if (cfg.batch_decode < 2u || (lane0_gap && lane1_gap)) return -2;
+            return lane0_gap ? -3 : -4;
+        }
         auto t0 = std::chrono::steady_clock::now();
         const bool return_all_logits=true, seed_mtp_kv=false, greedy_only=false;
         constexpr int ced_mode=0;
@@ -9337,8 +9432,20 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
         if (eng_grp) dispatch_group_wait(eng_grp, DISPATCH_TIME_FOREVER);
         probe_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime)*1e3;
         const auto* ids=static_cast<const int32_t*>(b_argmax.contents);
-        if (cb.status!=MTLCommandBufferStatusCompleted ||
-            std::any_of(ids,ids+M,[](int32_t id){ return uint32_t(id)>=129280u; })) {
+        if (!check_cb_done(cb, "Metal paired forward")) {
+            wait_engram_prefetch();
+            return -2;
+        }
+        if (std::any_of(ids,ids+M,[](int32_t id){ return uint32_t(id)>=129280u; })) {
+            if (cfg.batch_decode >= 2u) {
+                const bool bad0=std::any_of(ids,ids+split,[](int32_t id){ return uint32_t(id)>=129280u; });
+                const bool bad1=std::any_of(ids+split,ids+M,[](int32_t id){ return uint32_t(id)>=129280u; });
+                if (bad0 != bad1) {
+                    std::fprintf(stderr,"[dual] Metal verification failed on lane %d\n", bad0 ? 0 : 1);
+                    mtl.ordered=false;
+                    return bad0 ? -3 : -4;
+                }
+            }
             std::fprintf(stderr,"[dual] Metal verification failed, discarding both sequences\n");
             mtl.ordered=false;
             return -2;

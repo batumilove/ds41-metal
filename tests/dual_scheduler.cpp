@@ -11,9 +11,17 @@ using Gate = ds41::RequestGate;
 using Guard = ds41::GateGuard;
 
 struct FakeEngine {
-    struct { bool dual_decode = true; } cfg;
+    struct { bool dual_decode = true; uint32_t batch_decode = 0; } cfg;
     int lane = 0, exchanges = 0, calls = 0;
     bool decline = false;
+    int32_t fail_code = 0;
+    unsigned reset_mask = 0, resets = 0;
+    bool reset_lane(uint32_t id) {
+        assert(id < 2);
+        ++resets;
+        reset_mask |= 1u << id;
+        return true;
+    }
     uint32_t pos[2]{}, split = 0;
     std::vector<int32_t> packed;
     bool exchange_prefill_sequence() { lane ^= 1; ++exchanges; return true; }
@@ -22,6 +30,7 @@ struct FakeEngine {
         ++calls;
         assert(width >= 2 && n >= width+2 && n <= 12);
         if (decline) return -1;
+        if (fail_code < 0) { int32_t code = fail_code; fail_code = 0; return code; }
         pos[lane] = start;
         pos[1-lane] = other;
         split = width;
@@ -312,6 +321,150 @@ static void test_backlog() {
     assert(resident[0]==-1 && resident[1]==-1);
 }
 
+
+static void test_batch_lane_slots() {
+    Gate gate(12s,120s,60s,15.0,5.0,2);
+    FakeEngine e;
+    e.cfg.batch_decode = 2;
+    e.cfg.dual_decode = false;
+    {
+        Guard a(gate,true,true,false,{},true,7);
+        assert(a.acquired && a.ticket.lane == 0);
+        assert(gate.decode_lane_capacity() == 2 && gate.join_decode(a.ticket) == 0);
+        a.ticket.decoding = true;
+        int guest_lane = -1;
+        std::thread guest([&] {
+            Guard b(gate,true,true,false,{},true,7);
+            assert(b.acquired && b.ticket.paired && b.ticket.lane == 1);
+            guest_lane = gate.join_decode(b.ticket);
+            assert(guest_lane == 1);
+            b.result = Gate::Result::Done;
+        });
+        queued(gate, 1);
+        assert(gate.yield_if_due(a.ticket,[&]{ return e.exchange_prefill_sequence(); }));
+        guest.join();
+        assert(guest_lane == 1 && a.ticket.lane == 0 && e.lane == 0);
+        assert(gate.join_decode(a.ticket) == 0);
+        a.result = Gate::Result::Done;
+    }
+    auto st = gate.status();
+    assert(!st.active && !st.paused && !st.queued && st.finished == 2 && st.handoffs == 1);
+}
+
+static void test_batch_lane_reuse() {
+    Gate gate(12s,240s,60s,15.0,5.0,2);
+    FakeEngine e;
+    e.cfg.batch_decode = 2;
+    e.cfg.dual_decode = false;
+    int lane_b = -1, lane_c = -1;
+    {
+        Guard a(gate,true,true,false,{},true,7);
+        assert(a.acquired && a.ticket.lane == 0);
+        a.ticket.decoding = true;
+        std::thread b([&] {
+            Guard g(gate,true,true,false,{},true,7);
+            assert(g.acquired && g.ticket.lane == 1 && g.ticket.paired);
+            lane_b = g.ticket.lane;
+            gate.finish_inference(g.ticket);
+            g.result = Gate::Result::Cancelled;
+        });
+        queued(gate, 1);
+        assert(gate.yield_if_due(a.ticket,[&]{ return e.exchange_prefill_sequence(); }));
+        b.join();
+        assert(lane_b == 1 && a.ticket.lane == 0 && e.lane == 0);
+        std::thread c([&] {
+            Guard g(gate,true,true,false,{},true,7);
+            assert(g.acquired && g.ticket.lane == 1 && g.ticket.paired);
+            lane_c = g.ticket.lane;
+            g.result = Gate::Result::Done;
+        });
+        queued(gate, 1);
+        assert(gate.yield_if_due(a.ticket,[&]{ return e.exchange_prefill_sequence(); }));
+        c.join();
+        assert(lane_c == 1 && a.ticket.lane == 0 && e.lane == 0);
+        a.result = Gate::Result::Done;
+    }
+    auto st = gate.status();
+    assert(!st.active && !st.paused && !st.queued && st.cancelled == 1 && st.handoffs == 2);
+    Guard d(gate,true,true,false,{},true,7);
+    assert(d.acquired && d.ticket.lane == 0);
+    assert(gate.join_decode(d.ticket) == 0);
+    d.result = Gate::Result::Done;
+}
+
+static void test_batch_isolation(int32_t code, unsigned expected_mask,
+                                 bool a_valid, bool b_valid, unsigned expected_resets) {
+    Gate gate(12s,120s,60s,15.0,5.0,2);
+    FakeEngine e;
+    e.cfg.batch_decode = 2;
+    e.cfg.dual_decode = false;
+    DualPairCoordinator coord;
+    int32_t ids[12] = {1,2,3,4,5,6,7,8,9,10,11,12};
+    DualPairStep b_step{}, a_step{};
+    std::thread b;
+    {
+        Guard a(gate,true,true,false,{},true,11);
+        assert(a.acquired && a.ticket.lane == 0);
+        a.ticket.decoding = true;
+        b = std::thread([&] {
+            Guard g(gate,true,true,false,{},true,11);
+            assert(g.acquired && g.ticket.paired && g.ticket.lane == 1);
+            g.ticket.decoding = true;
+            b_step = coord.begin(e, g, ids, 5, 213);
+            if (b_step.valid()) {
+                assert(b_step.row_base == (b_valid ? 3u : 0u));
+                coord.finish_turn(e, g);
+                g.result = Gate::Result::Done;
+            } else {
+                assert(b_step.role == DualPairStep::Failed || b_step.role == DualPairStep::None);
+                g.result = b_step.role == DualPairStep::Failed ? Gate::Result::Error : Gate::Result::Done;
+            }
+        });
+        queued(gate, 1);
+        assert(gate.yield_if_due(a.ticket,[&]{ return e.exchange_prefill_sequence(); }));
+        assert(e.lane == 0 && coord.waiting());
+        e.fail_code = code;
+        a_step = coord.begin(e, a, ids, 3, 132);
+        if (code == -1) {
+            assert(a_step.role == DualPairStep::None);
+            coord.finish_turn(e, a);
+            assert(a.ticket.lane == 0 && !coord.waiting());
+            a.result = Gate::Result::Done;
+        } else if (a_valid) {
+            assert(a_step.valid() && a_step.row_base == 0 && a_step.role == DualPairStep::Second);
+            coord.finish_turn(e, a);
+            assert(a.ticket.lane == 0);
+            a.result = Gate::Result::Done;
+        } else {
+            assert(a_step.role == DualPairStep::Failed);
+            a.result = Gate::Result::Error;
+        }
+    }
+    if (code == -1) {
+        // The proposer falls back to its serial step after the decline.
+        b.join();
+        assert(!coord.waiting() && coord.paired_count() == 0 && coord.declined_count() == 1);
+        assert(e.reset_mask == 0 && e.resets == 0);
+        return;
+    }
+    b.join();
+    if (expected_mask == 1u) {
+        assert(b_step.valid() && b_step.row_base == 3u && a_step.role == DualPairStep::Failed);
+        assert(coord.isolated_count() == 1);
+    } else if (expected_mask == 2u) {
+        assert(a_step.valid() && a_step.row_base == 0u && b_step.role == DualPairStep::Failed);
+        assert(coord.isolated_count() == 1);
+    } else {
+        assert(a_step.role == DualPairStep::Failed && b_step.role == DualPairStep::Failed);
+        assert(coord.isolated_count() == 0);
+    }
+    assert(e.reset_mask == expected_mask && e.resets == expected_resets);
+    assert(coord.paired_count() == 0);
+    auto st = gate.status();
+    assert(!st.active && !st.paused && !st.queued && !coord.waiting());
+    assert(st.errors == (expected_mask == 3u ? 2u : 1u));
+}
+
 int main() {
     alarm(20); // A broken handoff must fail the test instead of hanging CI.
     test_no_wait();
@@ -326,5 +479,11 @@ int main() {
     }
     test_backlog();
     test_head_changes_during_allocation();
+    test_batch_lane_slots();
+    test_batch_lane_reuse();
+    test_batch_isolation(-1, 0u, true, false, 0u);
+    test_batch_isolation(-3, 1u, false, true, 1u);
+    test_batch_isolation(-4, 2u, true, false, 1u);
+    test_batch_isolation(-2, 3u, false, false, 2u);
     std::puts("dual scheduler passed");
 }

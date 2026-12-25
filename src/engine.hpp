@@ -3,6 +3,7 @@
 #include "metal_ctx.hpp"
 #include "vision.hpp"
 #include "safetensors.hpp"
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -413,6 +414,8 @@ struct EngineConfig {
     bool yield_prefill = true;
     // Opt in to paired target verification for compatible resident chats.
     bool dual_decode = false;
+    // M1 B=2 continuous decode lanes. 0/1 keep the serial/legacy paths.
+    uint32_t batch_decode = 0;
     uint32_t max_chunk = 8192;
     std::vector<int32_t> shortlist_ids;
 };
@@ -496,8 +499,39 @@ struct DS41Engine {
         uint32_t disk_tokens = 0;
         bool disabled = false;
     } spare;
+    // M1 lane model: stable lane ids 0 and 1 map to the working sequence
+    // (primary) and the parked sequence (spare). Every successful
+    // exchange_prefill_sequence() toggles the selected lane and swaps the
+    // complete sequence state, including KV, MTP KV, history, engram cache
+    // and pending projection flags. lane_sampler persists per lane across
+    // exchanges; sampler scratch buffers remain shared and per-step.
+    uint32_t current_lane_id = 0;
+    struct LaneSamplerState {
+        uint64_t rng = 0x9E3779B97F4A7C15ULL;
+        float temperature = 0.f;
+        float top_p = 1.f;
+        bool greedy = false;
+    } lane_sampler[2];
+    // Bit n is set while a forward/paired Metal command buffer for lane n may
+    // reference that lane's swapped buffers. Snapshot writes and restores
+    // refuse to run while any lane's GPU work is in flight.
+    std::atomic<uint32_t> gpu_inflight_lanes{0};
+    struct GpuLaneBusy {
+        std::atomic<uint32_t>* mask;
+        uint32_t bits;
+        GpuLaneBusy(std::atomic<uint32_t>& m, uint32_t b) : mask(&m), bits(b) {
+            mask->fetch_or(bits, std::memory_order_acq_rel);
+        }
+        ~GpuLaneBusy() { mask->fetch_and(~bits, std::memory_order_acq_rel); }
+        GpuLaneBusy(const GpuLaneBusy&) = delete;
+        GpuLaneBusy& operator=(const GpuLaneBusy&) = delete;
+    };
+    uint32_t lane_disk_last(uint32_t lane_id) const;
+    void set_lane_disk_last(uint32_t lane_id, uint32_t value);
+    bool reset_lane(uint32_t lane_id);
     bool reserve_encoder_checkpoint();
     bool exchange_prefill_sequence();
+    bool select_lane(uint32_t lane_id);
 
     // Exact two-stream target verification primitive. Each lane keeps its own
     // KV, engram and MTP state. The caller must coordinate sampling and commit
@@ -559,9 +593,10 @@ struct DS41Engine {
     std::vector<int32_t> live_tokens;
     std::vector<KVSnapshot> kv_snapshots;
     void save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len, bool mtp_seeded, bool pinned = false,
-                          const std::vector<ImageSpanSig>* img_sigs = nullptr, bool disk_ok = true);
+                          const std::vector<ImageSpanSig>* img_sigs = nullptr, bool disk_ok = true,
+                          uint32_t lane_id = 0);
     uint32_t restore_best_prefix(const std::vector<int32_t>& prompt_ids, bool& out_mtp_seeded, bool need_mtp,
-                                 const std::vector<ImageSpanSig>* img_sigs = nullptr);
+                                 const std::vector<ImageSpanSig>* img_sigs = nullptr, uint32_t lane_id = 0);
     uint32_t find_longest_common_prefix(const std::vector<int32_t>& prompt_ids, uint32_t max_len,
                                         const std::vector<ImageSpanSig>* img_sigs = nullptr) const;
 
@@ -600,8 +635,8 @@ struct DS41Engine {
     void kv_disk_init();
     void kv_disk_scan_dir(const std::string& dir, bool cold);
     id<MTLBuffer> kv_disk_serialize(const KVSnapshot& snap) const;
-    bool kv_disk_store(KVSnapshot& snap, bool wait);
-    bool kv_disk_load(const KvDiskEntry& match, KVSnapshot& snap, KvReadFailure& failure);
+    bool kv_disk_store(KVSnapshot& snap, bool wait, uint32_t lane_id = 0);
+    bool kv_disk_load(const KvDiskEntry& match, KVSnapshot& snap, KvReadFailure& failure, uint32_t lane_id = 0);
     bool kv_disk_find(const std::vector<int32_t>& prompt_ids, uint32_t min_len,
                       uint32_t max_len, bool need_mtp, KvDiskEntry& match);
     void kv_disk_enforce();

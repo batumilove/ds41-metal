@@ -200,6 +200,22 @@ dual += attention+'''
             }
 '''
 dual += s[s.index('            encode_wo_a(mtl, enc, b_attn_o', forward):end]
+# Diagnostic per-layer timing is flag-gated in the serial forward only; drop
+# its marked blocks from the synthetic paired decode path.
+def strip_layer_timing(text):
+    out=[]
+    skip=False
+    for line in text.splitlines(keepends=True):
+        if 'LAYER_TIMING_BEGIN' in line:
+            skip=True
+            continue
+        if 'LAYER_TIMING_END' in line:
+            skip=False
+            continue
+        if not skip:
+            out.append(line)
+    return ''.join(out)
+dual = strip_layer_timing(dual)
 if drafts:
     dual=once(dual,'M>cfg.max_chunk || has_mtp ||','M>cfg.max_chunk || !has_mtp ||')
     # Rejected prefixes need the correct lane's odd compressed KV tail.

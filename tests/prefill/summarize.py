@@ -13,7 +13,7 @@ STEPS = (1,2,3,4,5,6,7)
 def read(path):
     if not __debug__:
         raise RuntimeError('Assertions required')
-    lines = Path(path).read_text().splitlines()
+    lines = [l for l in Path(path).read_text().splitlines() if not l.startswith('[engram]')]
     header, = [line for line in lines if line.startswith('TEST ')]
     layers,seed,repeats = map(int,re.fullmatch(
         r'TEST layers=(\d+) seed=(\d+) repeats=(\d+)', header).groups())

@@ -15,7 +15,7 @@ WIDTHS = ((1,1), (2,3), (4,4), (5,3), (6,6), (7,1), (3,2), (1,4), (4,5),
 def parse(path):
     if not __debug__:
         raise RuntimeError('Assertions required')
-    raw = Path(path).read_text().splitlines()
+    raw = [l for l in Path(path).read_text().splitlines() if not l.startswith('[engram]')]
     header, = [r for r in raw if r.startswith('TEST ')]
     assert [r for r in raw if r.startswith('VERIFIED ')] == [raw[-1]]
     def fields(line):

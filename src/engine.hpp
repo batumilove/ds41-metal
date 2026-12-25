@@ -589,6 +589,11 @@ struct DS41Engine {
     std::string kv_fingerprint;
     bool kv_disk_on = false;
     uint32_t kv_disk_last = 0;   // tokens restored from disk by the most recent prefix lookup
+    // Diagnostic per-layer prefill timing (DS41_FLOOR_TIMING=1).
+    bool layer_timing_on = false;
+    bool layer_timing_ts = false;
+    id<MTLCounterSet> layer_timing_ts_set = nil;
+    uint32_t layer_timing_fwd = 0;
     uint32_t kv_window_tokens = 0;
     std::mutex kv_disk_mu;
     std::mutex kv_disk_write_mu;

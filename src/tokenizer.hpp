@@ -9,6 +9,8 @@
 #include <unordered_map>
 #include <vector>
 #include <queue>
+#include <memory>
+#include <mutex>
 
 namespace ds41 {
 
@@ -43,6 +45,54 @@ struct BPETokenizer {
     int32_t think_start_id = 128821;
     int32_t think_end_id = 128822;
     int32_t dsml_id = 128825;
+    size_t max_special_len = 0;
+
+    // Optional incremental prompt tokenization (--incremental-tokenize).
+    // Disabled by default; when off no cache state is allocated or read.
+    struct IncrementalEntry {
+        std::string text;
+        std::vector<int32_t> ids;
+        std::vector<size_t> offsets;
+        bool ends_with_special = false;
+        bool chunk_boundary_known = false;
+        size_t last_chunk_start_offset = 0;
+        uint64_t stamp = 0;
+        bool valid = false;
+    };
+    struct IncrementalState {
+        std::mutex mu;
+        std::vector<IncrementalEntry> entries;
+        uint64_t clock = 0;
+        uint64_t full_encodes = 0;
+        uint64_t exact_hits = 0;
+        uint64_t splices = 0;
+        uint64_t fallbacks = 0;
+    };
+    struct IncrementalStats {
+        uint64_t full_encodes = 0;
+        uint64_t exact_hits = 0;
+        uint64_t splices = 0;
+        uint64_t fallbacks = 0;
+    };
+    static constexpr size_t incremental_capacity = 8;
+    static constexpr size_t incremental_overlap_tokens = 8;
+    bool incremental_enabled = false;
+    mutable std::shared_ptr<IncrementalState> incremental_state;
+
+    void set_incremental_tokenize(bool on) {
+        incremental_enabled = on;
+        if (on && !incremental_state) incremental_state = std::make_shared<IncrementalState>();
+    }
+    IncrementalStats incremental_stats() const {
+        IncrementalStats out;
+        if (!incremental_state) return out;
+        std::lock_guard<std::mutex> lock(incremental_state->mu);
+        out.full_encodes = incremental_state->full_encodes;
+        out.exact_hits = incremental_state->exact_hits;
+        out.splices = incremental_state->splices;
+        out.fallbacks = incremental_state->fallbacks;
+        return out;
+    }
 
     struct SpecialNode {
         std::unordered_map<unsigned char, size_t> next;
@@ -102,6 +152,9 @@ struct BPETokenizer {
         think_end_id   = find_sp("</think>", 128822);
         dsml_id        = find_sp("｜DSML｜", 128825);
 
+        max_special_len = 0;
+        for (const auto& special : specials)
+            if (special.first.size() > max_special_len) max_special_len = special.first.size();
         special_trie.clear();
         special_trie.emplace_back();
         for (const auto& special : specials) {
@@ -231,6 +284,244 @@ struct BPETokenizer {
         return out;
     }
 
+    struct EncodeMeta {
+        std::vector<size_t> offsets;
+        bool ends_with_special = false;
+        bool chunk_boundary_known = false;
+        size_t last_chunk_start_offset = 0;
+        bool valid = true;
+    };
+
+    static bool is_valid_utf8(std::string_view s) {
+        size_t i = 0;
+        while (i < s.size()) {
+            unsigned char c = static_cast<unsigned char>(s[i]);
+            if (c < 0x80) { ++i; continue; }
+            size_t extra = 0;
+            uint32_t cp = 0;
+            if (c >= 0xC2 && c <= 0xDF) { extra = 1; cp = c & 0x1Fu; }
+            else if (c >= 0xE0 && c <= 0xEF) { extra = 2; cp = c & 0x0Fu; }
+            else if (c >= 0xF0 && c <= 0xF4) { extra = 3; cp = c & 0x07u; }
+            else return false;
+            if (s.size() - i <= extra) return false;
+            for (size_t k = 1; k <= extra; ++k) {
+                unsigned char cc = static_cast<unsigned char>(s[i + k]);
+                if ((cc & 0xC0) != 0x80) return false;
+                cp = (cp << 6) | (cc & 0x3Fu);
+            }
+            if (extra == 2 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) return false;
+            if (extra == 3 && (cp < 0x10000 || cp > 0x10FFFF)) return false;
+            i += extra + 1;
+        }
+        return true;
+    }
+
+    static bool is_utf8_boundary(std::string_view s, size_t offset) {
+        return offset >= s.size() ||
+               (static_cast<unsigned char>(s[offset]) & 0xC0) != 0x80;
+    }
+
+    bool decoded_matches(const std::vector<int32_t>& ids, std::string_view text) const {
+        size_t pos = 0;
+        for (int32_t id : ids) {
+            if (id < 0 || uint32_t(id) >= id_to_str.size()) return false;
+            const std::string& s = id_to_str[uint32_t(id)];
+            if (pos > text.size() || s.size() > text.size() - pos) return false;
+            if (!s.empty() && std::memcmp(text.data() + pos, s.data(), s.size()) != 0) return false;
+            pos += s.size();
+        }
+        return pos == text.size();
+    }
+
+    // Mirrors encode() token for token while recording each token's byte start,
+    // the final plain pretoken chunk boundary, and whether the text ends in a
+    // complete special token. The offline test asserts parity with encode().
+    void encode_plain_meta(std::string_view text, size_t base,
+                           std::vector<int32_t>& out, EncodeMeta& meta) const {
+        size_t cursor = base;
+        for (const auto& part : pretokenize_v41(text)) {
+            if (part.empty()) continue;
+            meta.last_chunk_start_offset = cursor;
+            size_t before = out.size();
+            bpe_chunk(part, out);
+            size_t token_pos = cursor;
+            size_t chunk_end = cursor + part.size();
+            for (size_t i = before; i < out.size(); ++i) {
+                int32_t id = out[i];
+                meta.offsets.push_back(token_pos);
+                if (id < 0 || uint32_t(id) >= id_to_str.size()) { meta.valid = false; continue; }
+                size_t len = id_to_str[uint32_t(id)].size();
+                if (token_pos > chunk_end || len > chunk_end - token_pos) meta.valid = false;
+                else token_pos += len;
+            }
+            if (token_pos != chunk_end) meta.valid = false;
+            cursor = chunk_end;
+        }
+    }
+
+    std::vector<int32_t> encode_with_meta(std::string_view text, EncodeMeta& meta) const {
+        meta = EncodeMeta{};
+        std::vector<int32_t> out;
+        out.reserve(text.size() / 3 + 16);
+        size_t pos = 0, plain_start = 0;
+        bool ends_special = false;
+        while (pos < text.size()) {
+            size_t node = 0, best_len = 0;
+            int32_t best_id = -1;
+            if (!special_trie.empty()) {
+                for (size_t end = pos; end < text.size(); ++end) {
+                    auto found = special_trie[node].next.find((unsigned char)text[end]);
+                    if (found == special_trie[node].next.end()) break;
+                    node = found->second;
+                    if (special_trie[node].id >= 0) {
+                        best_len = end - pos + 1;
+                        best_id = special_trie[node].id;
+                    }
+                }
+            }
+            if (best_id < 0) { ++pos; continue; }
+            if (pos > plain_start)
+                encode_plain_meta(text.substr(plain_start, pos - plain_start), plain_start, out, meta);
+            meta.offsets.push_back(pos);
+            out.push_back(best_id);
+            pos += best_len;
+            plain_start = pos;
+            ends_special = (pos == text.size());
+        }
+        if (plain_start < text.size()) {
+            encode_plain_meta(text.substr(plain_start), plain_start, out, meta);
+            ends_special = false;
+        }
+        meta.ends_with_special = ends_special;
+        if (meta.offsets.size() != out.size()) meta.valid = false;
+        if (meta.valid && !is_valid_utf8(text)) meta.valid = false;
+        if (meta.valid && !decoded_matches(out, text)) meta.valid = false;
+        meta.chunk_boundary_known = meta.valid;
+        return out;
+    }
+
+    // Earliest byte position in the tail of text that begins a proper prefix
+    // of a configured special token. A new special match could start there
+    // once more bytes are appended.
+    size_t earliest_special_prefix_suffix(std::string_view text) const {
+        if (special_trie.empty() || text.empty()) return text.size();
+        size_t max_len = max_special_len;
+        if (max_len == 0)
+            for (const auto& sp : specials)
+                if (sp.first.size() > max_len) max_len = sp.first.size();
+        if (max_len <= 1) return text.size();
+        size_t start = text.size() >= max_len ? text.size() - (max_len - 1) : 0;
+        for (size_t q = start; q < text.size(); ++q) {
+            size_t node = 0;
+            bool matched = true;
+            for (size_t i = q; i < text.size(); ++i) {
+                auto found = special_trie[node].next.find((unsigned char)text[i]);
+                if (found == special_trie[node].next.end()) { matched = false; break; }
+                node = found->second;
+            }
+            if (matched && !special_trie[node].next.empty()) return q;
+        }
+        return text.size();
+    }
+
+    void cache_insert_locked(IncrementalState& state, IncrementalEntry&& entry) const {
+        for (auto& existing : state.entries) {
+            if (existing.text == entry.text) { existing = std::move(entry); return; }
+        }
+        if (state.entries.size() >= incremental_capacity) {
+            size_t oldest = 0;
+            for (size_t i = 1; i < state.entries.size(); ++i)
+                if (state.entries[i].stamp < state.entries[oldest].stamp) oldest = i;
+            state.entries.erase(state.entries.begin() + static_cast<std::ptrdiff_t>(oldest));
+        }
+        state.entries.push_back(std::move(entry));
+    }
+
+    // Cache lookup and safe tail splice. On any unsafe boundary or overlap
+    // mismatch the full prompt is tokenized instead.
+    std::vector<int32_t> encode_incremental(std::string_view text) const {
+        if (!incremental_state) return encode(text);
+        IncrementalState& state = *incremental_state;
+        std::lock_guard<std::mutex> lock(state.mu);
+        size_t best = state.entries.size();
+        for (size_t i = 0; i < state.entries.size(); ++i) {
+            const auto& e = state.entries[i];
+            if (!e.valid || e.text.empty() || e.text.size() > text.size()) continue;
+            if (std::memcmp(text.data(), e.text.data(), e.text.size()) != 0) continue;
+            if (best == state.entries.size() || e.text.size() > state.entries[best].text.size()) best = i;
+        }
+        if (best < state.entries.size() && state.entries[best].text.size() == text.size()) {
+            state.entries[best].stamp = ++state.clock;
+            ++state.exact_hits;
+            return state.entries[best].ids;
+        }
+        bool fallback = false;
+        if (best < state.entries.size()) {
+            const IncrementalEntry& e = state.entries[best];
+            const size_t n = e.ids.size();
+            bool safe = e.valid && e.offsets.size() == n && n > 0 &&
+                        (e.ends_with_special || e.chunk_boundary_known) &&
+                        is_valid_utf8(text);
+            size_t s = 0, o = 0;
+            if (safe) {
+                s = n > incremental_overlap_tokens ? n - incremental_overlap_tokens : 0;
+                while (s > 0 && !is_utf8_boundary(e.text, e.offsets[s])) --s;
+                o = e.offsets[s];
+                if (o > e.text.size()) safe = false;
+                else if (o > earliest_special_prefix_suffix(e.text)) safe = false;
+                else if (!e.ends_with_special &&
+                         (!e.chunk_boundary_known || o > e.last_chunk_start_offset)) safe = false;
+            }
+            if (safe) {
+                EncodeMeta meta;
+                std::vector<int32_t> suffix_ids = encode_with_meta(text.substr(o), meta);
+                size_t overlap = n - s;
+                if (meta.valid && suffix_ids.size() >= overlap &&
+                    std::equal(e.ids.begin() + static_cast<std::ptrdiff_t>(s), e.ids.end(), suffix_ids.begin())) {
+                    std::vector<int32_t> result;
+                    result.reserve(s + suffix_ids.size());
+                    result.insert(result.end(), e.ids.begin(), e.ids.begin() + static_cast<std::ptrdiff_t>(s));
+                    result.insert(result.end(), suffix_ids.begin(), suffix_ids.end());
+                    IncrementalEntry ne;
+                    ne.text.assign(text.data(), text.size());
+                    ne.ids = result;
+                    ne.offsets.reserve(result.size());
+                    for (size_t i = 0; i < s; ++i) ne.offsets.push_back(e.offsets[i]);
+                    for (size_t i = 0; i < suffix_ids.size(); ++i)
+                        ne.offsets.push_back(o + meta.offsets[i]);
+                    ne.ends_with_special = meta.ends_with_special;
+                    ne.chunk_boundary_known = false;
+                    ne.last_chunk_start_offset = 0;
+                    ne.stamp = ++state.clock;
+                    ne.valid = meta.valid && ne.offsets.size() == result.size();
+                    if (ne.valid) cache_insert_locked(state, std::move(ne));
+                    ++state.splices;
+                    return result;
+                }
+                fallback = true;
+            } else {
+                fallback = true;
+            }
+        }
+        if (fallback) ++state.fallbacks;
+        EncodeMeta meta;
+        std::vector<int32_t> ids = encode_with_meta(text, meta);
+        ++state.full_encodes;
+        if (meta.valid && !text.empty()) {
+            IncrementalEntry ne;
+            ne.text.assign(text.data(), text.size());
+            ne.ids = ids;
+            ne.offsets = meta.offsets;
+            ne.ends_with_special = meta.ends_with_special;
+            ne.chunk_boundary_known = meta.chunk_boundary_known;
+            ne.last_chunk_start_offset = meta.last_chunk_start_offset;
+            ne.stamp = ++state.clock;
+            ne.valid = true;
+            cache_insert_locked(state, std::move(ne));
+        }
+        return ids;
+    }
+
     std::string decode_token(int32_t id) const {
         if (id >= 0 && uint32_t(id) < vocab_size) return id_to_str[id];
         return "";
@@ -274,7 +565,7 @@ struct BPETokenizer {
         return encode_chat_v41(full, {}, thinking, 75, nullptr);
     }
 
-    std::vector<int32_t> encode_chat_v41(
+    std::string render_chat_v41(
         const std::vector<ChatMessage>& raw_msgs,
         const std::vector<std::string>& tool_schemas_json,
         bool thinking,
@@ -406,6 +697,19 @@ struct BPETokenizer {
                 else prompt += "</think>";
             }
         }
+        return prompt;
+    }
+
+    std::vector<int32_t> encode_chat_v41(
+        const std::vector<ChatMessage>& raw_msgs,
+        const std::vector<std::string>& tool_schemas_json,
+        bool thinking,
+        int reasoning_effort,
+        std::string (*encode_tc_params_fn)(const std::string&)
+    ) const {
+        std::string prompt = render_chat_v41(raw_msgs, tool_schemas_json, thinking,
+                                             reasoning_effort, encode_tc_params_fn);
+        if (incremental_enabled) return encode_incremental(prompt);
         return encode(prompt);
     }
 };

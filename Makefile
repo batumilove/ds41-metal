@@ -13,7 +13,7 @@ build/ds41-server: src/request_gate.hpp src/dual_scheduler.hpp src/safetensors.h
 clean:
 	rm -rf build/*
 
-.PHONY: test-queue test-sequences test-disk test-metal test-dual-scheduler
+.PHONY: test-queue test-sequences test-disk test-metal test-dual-scheduler test-incremental-tokenize
 test-dual-scheduler:
 	mkdir -p build
 	$(CXX) -isysroot "$(DS41_SDK_PATH)" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined tests/dual_scheduler.cpp -Isrc -o build/dual-scheduler-test
@@ -44,6 +44,11 @@ test-disk:
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc src/engine.mm src/tokenizer_split.mm tests/disk_restore.mm $(LDFLAGS) -o build/disk-test
 	./build/disk-test
+
+test-incremental-tokenize:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc src/tokenizer_split.mm tests/incremental_tokenize.mm $(LDFLAGS) -o build/incremental-tokenize-test
+	./build/incremental-tokenize-test "$${DS41_TEST_TOKENIZER:-$$HOME/.omlx-deepseek/native/weights/tokenizer.bin}"
 
 .PHONY: dual-verifier
 dual-verifier:

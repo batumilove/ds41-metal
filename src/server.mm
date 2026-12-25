@@ -3158,6 +3158,7 @@ int main(int argc, char** argv) {
         std::vector<std::string> model_aliases;
         bool bench_mode = false;
         bool use_mtp = true;
+        bool incremental_tokenize = false;
 
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
@@ -3184,6 +3185,7 @@ int main(int argc, char** argv) {
                             "  --dual-decode          Enable exact two-stream target verification and compatible request pairing\n"
                             "  --no-prefill-yield      Disable time sharing of text prefill and decode\n"
                             "  --no-ced               Disable CED prefill skip\n"
+                            "  --incremental-tokenize Reuse cached prefix tokenization for appended prompts (default: off)\n"
                             "  --bench                Run built-in benchmark mode\n");
                 return 0;
             }
@@ -3211,6 +3213,7 @@ int main(int argc, char** argv) {
             else if (a == "--dual-decode") cfg.dual_decode = true;
             else if (a == "--no-prefill-yield") cfg.yield_prefill = false;
             else if (a == "--no-ced") cfg.ced_prefill = false;
+            else if (a == "--incremental-tokenize") incremental_tokenize = true;
             else if (a == "--model-alias" && i + 1 < argc) model_aliases.push_back(argv[++i]);
             else if (a == "--bench") bench_mode = true;
         }
@@ -3224,6 +3227,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Failed to load tokenizer.bin\n");
             return 1;
         }
+        tok.set_incremental_tokenize(incremental_tokenize);
         // Build zero-quantization All-ASCII/Code + Special token shortlist for fast MTP draft head!
         {
             std::vector<uint8_t> keep(129280, 0);

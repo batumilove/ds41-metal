@@ -44,6 +44,15 @@ younger eligible stream. A new request after a tool call has no reserved
 position. These tests validate order of admission, not completion order
 or observed time to first token.
 
+`make test-incremental-tokenize` compiles the tokenizer and the incremental
+prompt cache offline (no model weights, Metal, or server socket). It reads
+`tokenizer.bin` read-only from `DS41_TEST_TOKENIZER` or the local prepared
+weights path and skips if that file is absent. It compares full and
+incremental chat prompts across assistant/tool extensions, unicode, numbers,
+special-token prefix splits, invalid UTF-8 and LRU eviction. It asserts the
+incremental output is token-for-token equal to full tokenization and that
+mismatch/unsafe-boundary cases fall back to full tokenization.
+
 `make test-disk` creates a private temporary directory, uses real Metal
 buffers without loading a model, and tests file identity, damaged keys,
 startup cleanup, concurrent spill coalescing, caps and tier migration.

@@ -617,6 +617,10 @@ struct DS41Engine {
     // Returns argmax token for last position (M-1).
     // ced_mode: -1=auto (start_pos==0 && M>128), 0=none, 1=multi-chunk encoder only (skip L20..39), 2=final chunk tail128
     void wait_engram_prefetch();
+    void arm_engram_prefetch(uint32_t prefetch_start, uint32_t prefetch_M,
+                             bool overlap_l1, bool overlap_l14, dispatch_group_t wait_grp = nullptr);
+    bool take_engram_prefetch(uint32_t start_pos, uint32_t M,
+                              uint64_t& l1_ev, uint64_t& l14_ev, dispatch_group_t __strong& eng_grp);
     void engram_fetch_signal(uint32_t layer_slot, uint32_t start_pos, uint32_t M,
                              uint16_t* dst, id<MTLSharedEvent> ev, uint64_t ev_val,
                              bool is_tree, uint32_t trunk_len, int32_t lt0, int32_t lt1,

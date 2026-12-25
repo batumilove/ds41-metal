@@ -13,7 +13,7 @@ build/ds41-server: src/request_gate.hpp src/dual_scheduler.hpp src/safetensors.h
 clean:
 	rm -rf build/*
 
-.PHONY: test-queue test-sequences test-disk test-metal test-dual-scheduler test-incremental-tokenize
+.PHONY: test-queue test-sequences test-disk test-metal test-dual-scheduler test-incremental-tokenize test-engram-prefetch
 test-dual-scheduler:
 	mkdir -p build
 	$(CXX) -isysroot "$(DS41_SDK_PATH)" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined tests/dual_scheduler.cpp -Isrc -o build/dual-scheduler-test
@@ -39,6 +39,11 @@ test-sequences:
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc src/engine.mm src/tokenizer_split.mm tests/sequence_swap.mm $(LDFLAGS) -o build/sequence-test
 	./build/sequence-test
+
+test-engram-prefetch:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(OBJCXX) -Isrc src/engine.mm src/tokenizer_split.mm tests/engram_prefetch.mm $(LDFLAGS) -o build/engram-prefetch-test
+	./build/engram-prefetch-test
 
 test-disk:
 	mkdir -p build

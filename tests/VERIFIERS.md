@@ -44,6 +44,12 @@ younger eligible stream. A new request after a tool call has no reserved
 position. These tests validate order of admission, not completion order
 or observed time to first token.
 
+`make test-engram-prefetch` builds a synthetic two-layer Engram table with no
+model weights and exercises two consecutive chunks through the same serial
+feeder, event rotation and handoff re-arm as `forward()`. It compares every
+fetched row byte-for-byte with the serial fetch, and refetches after the
+handoff clears and overwrites the pending buffer.
+
 `make test-incremental-tokenize` compiles the tokenizer and the incremental
 prompt cache offline (no model weights, Metal, or server socket). It reads
 `tokenizer.bin` read-only from `DS41_TEST_TOKENIZER` or the local prepared

@@ -1498,8 +1498,11 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
     }
 
     if (stopped()) return st;
-    if (main_end > pos + eng.cfg.max_chunk) {
-        eng.prepare_prompt_engram(prompt_ids.data() + pos, main_end - pos, pos);
+    if (total_prompt > pos) {
+        // Chunk N+1 prefetch reads the compressed n-gram history directly.
+        // Populate every unprocessed prompt token before the first forward so
+        // prefetch can cross chunk and segment boundaries.
+        eng.prepare_prompt_engram(prompt_ids.data() + pos, total_prompt - pos, pos);
     }
     // Preserve the original chunk and verification plans. Inside large
     // text prefills there is one extra safe turn before the next KV source.
@@ -1570,6 +1573,34 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
                     next_chunk = nrem - 128u;
                 }
                 if (next_chunk < 16u) { next_start = 0; next_chunk = 0; }
+            } else if (is_last_in_seg && si + 1 < segs.size()) {
+                // Prefetch the first chunk of the next checkpoint segment while
+                // this segment's last chunk is still computing.
+                const auto& nseg = segs[si + 1];
+                uint32_t nstart = seg_end;
+                uint32_t nseg_len = nseg.end_pos > nstart ? nseg.end_pos - nstart : 0u;
+                bool nseg_has_img = false;
+                if (has_images) {
+                    for (const auto& sp : *image_spans) {
+                        if (sp.start_pos < nseg.end_pos && sp.start_pos + sp.n_tokens > nstart) {
+                            nseg_has_img = true;
+                            break;
+                        }
+                    }
+                }
+                bool nseg_ced = (!nseg_has_img && eng.cfg.ced_prefill && nseg_len > 128u &&
+                                 eng.cfg.num_layers > 20);
+                uint32_t nchunk = std::min<uint32_t>(nseg_len, eng.cfg.max_chunk);
+                if (opts.prefill && !nseg_has_img && !nseg_ced && nseg_len <= 48u && nseg_len > 0u) {
+                    uint32_t max_rows = opts.prefill == 1 ? 12u : 7u;
+                    uint32_t parts = (nseg_len + max_rows - 1u) / max_rows;
+                    nchunk = (nseg_len + parts - 1u) / parts;
+                }
+                if (nseg_ced && nseg_len > eng.cfg.max_chunk &&
+                    (nseg_len - eng.cfg.max_chunk) < 128u) {
+                    nchunk = nseg_len - 128u;
+                }
+                if (nchunk >= 16u) { next_start = nstart; next_chunk = nchunk; }
             }
             int ced_mode = seg_ced ? (is_last_in_seg && !encoder_only ? 2 : 1) : 0;
             // A system or turn checkpoint may supply most of the MTP window

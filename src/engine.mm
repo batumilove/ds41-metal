@@ -5104,6 +5104,47 @@ void DS41Engine::wait_engram_prefetch() {
     eng_prefetch_start = UINT32_MAX;
 }
 
+void DS41Engine::arm_engram_prefetch(uint32_t prefetch_start, uint32_t prefetch_M,
+                                     bool overlap_l1, bool overlap_l14, dispatch_group_t wait_grp) {
+    if (prefetch_M == 0u) return;
+    eng_prefetch_grp = dispatch_group_create();
+    eng_prefetch_start = prefetch_start;
+    eng_prefetch_M = prefetch_M;
+    uint64_t nl1  = overlap_l1  ? ++eng_next_val[0] : 0;
+    uint64_t nl14 = overlap_l14 ? ++eng_next_val[1] : 0;
+    uint16_t* nd0 = (uint16_t*)[b_eng_next[0] contents];
+    uint16_t* nd1 = (uint16_t*)[b_eng_next[1] contents];
+    id<MTLSharedEvent> nev0 = eng_next_ev[0], nev1 = eng_next_ev[1];
+    const auto dispatched = std::chrono::steady_clock::now();
+    DS41Engine* self = this;
+    dispatch_group_t prev_grp = wait_grp;
+    dispatch_group_t grp = eng_prefetch_grp;
+    dispatch_queue_t q = engram.feeder_queue();
+    dispatch_group_async(grp, q, ^{
+        if (prev_grp) dispatch_group_wait(prev_grp, DISPATCH_TIME_FOREVER);
+        if (overlap_l1)  self->engram_fetch_signal(0, prefetch_start, prefetch_M, nd0, nev0, nl1, false, 0, 0, 0, 0, 1, dispatched);
+        if (overlap_l14) self->engram_fetch_signal(1, prefetch_start, prefetch_M, nd1, nev1, nl14, false, 0, 0, 0, 0, 1, dispatched);
+    });
+}
+
+bool DS41Engine::take_engram_prefetch(uint32_t start_pos, uint32_t M,
+                                      uint64_t& l1_ev, uint64_t& l14_ev, dispatch_group_t __strong& eng_grp) {
+    if (eng_prefetch_M != M || eng_prefetch_start != start_pos) return false;
+    std::swap(b_eng_in[0], b_eng_next[0]);
+    std::swap(b_eng_in[1], b_eng_next[1]);
+    std::swap(eng_event[0], eng_next_ev[0]);
+    std::swap(eng_event[1], eng_next_ev[1]);
+    std::swap(eng_event_val[0], eng_next_val[0]);
+    std::swap(eng_event_val[1], eng_next_val[1]);
+    l1_ev  = eng_event_val[0];
+    l14_ev = eng_event_val[1];
+    eng_grp = eng_prefetch_grp; // waited at end of forward() (already signaled!)
+    eng_prefetch_grp = nullptr;
+    eng_prefetch_M = 0;
+    eng_prefetch_start = UINT32_MAX;
+    return true;
+}
+
 void DS41Engine::prepare_prompt_engram(const int32_t* token_ids, uint32_t count, uint32_t start_pos) {
     wait_engram_prefetch();
     if (count > 0) engram.update_tokens(token_ids, count, start_pos);
@@ -5951,39 +5992,9 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
         dispatch_queue_t eng_q = engram.feeder_queue();
 
         if (M >= 16u && (overlap_l1 || overlap_l14)) {
-            bool prefetch_hit = (eng_prefetch_M == M && eng_prefetch_start == start_pos);
+            bool prefetch_hit = take_engram_prefetch(start_pos, M, l1_ev, l14_ev, eng_grp);
             if (prefetch_hit) {
-                std::swap(b_eng_in[0], b_eng_next[0]);
-                std::swap(b_eng_in[1], b_eng_next[1]);
-                std::swap(eng_event[0], eng_next_ev[0]);
-                std::swap(eng_event[1], eng_next_ev[1]);
-                std::swap(eng_event_val[0], eng_next_val[0]);
-                std::swap(eng_event_val[1], eng_next_val[1]);
-                l1_ev  = eng_event_val[0];
-                l14_ev = eng_event_val[1];
-                eng_grp = eng_prefetch_grp; // waited at end of forward() (already signaled!)
-                eng_prefetch_grp = nullptr;
-                eng_prefetch_M = 0;
-                eng_prefetch_start = UINT32_MAX;
-
-                if (prefetch_M > 0u) {
-                    eng_prefetch_grp = dispatch_group_create();
-                    eng_prefetch_start = prefetch_start;
-                    eng_prefetch_M = prefetch_M;
-                    uint64_t nl1  = overlap_l1  ? ++eng_next_val[0] : 0;
-                    uint64_t nl14 = overlap_l14 ? ++eng_next_val[1] : 0;
-                    uint16_t* nd0 = (uint16_t*)[b_eng_next[0] contents];
-                    uint16_t* nd1 = (uint16_t*)[b_eng_next[1] contents];
-                    id<MTLSharedEvent> nev0 = eng_next_ev[0], nev1 = eng_next_ev[1];
-                    const auto dispatched = std::chrono::steady_clock::now();
-                    DS41Engine* self = this;
-                    dispatch_group_t prev_grp = eng_grp;
-                    dispatch_group_async(eng_prefetch_grp, eng_q, ^{
-                        if (prev_grp) dispatch_group_wait(prev_grp, DISPATCH_TIME_FOREVER);
-                        if (overlap_l1)  self->engram_fetch_signal(0, prefetch_start, prefetch_M, nd0, nev0, nl1, false, 0, 0, 0, 0, 1, dispatched);
-                        if (overlap_l14) self->engram_fetch_signal(1, prefetch_start, prefetch_M, nd1, nev1, nl14, false, 0, 0, 0, 0, 1, dispatched);
-                    });
-                }
+                arm_engram_prefetch(prefetch_start, prefetch_M, overlap_l1, overlap_l14, eng_grp);
             } else {
                 wait_engram_prefetch();
                 if (engram.seq_cache.size() < start_pos + M) engram.update_tokens(token_ids, M, start_pos);
@@ -6138,6 +6149,11 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                 }
                 if (yielded && (cur_h!=b_h || cur_pre!=b_pre || mtl.ordered))
                     std::abort();
+                // A handoff waits for and drops the next-chunk prefetch before
+                // swapping the Engram history. Re-arm it as soon as this lane
+                // owns the sequence again, well before layers 15..39.
+                if (prefetch_M > 0u && eng_prefetch_M == 0u && (overlap_l1 || overlap_l14))
+                    arm_engram_prefetch(prefetch_start, prefetch_M, overlap_l1, overlap_l14);
                 cb = [mtl.queue commandBuffer];
                 enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             }

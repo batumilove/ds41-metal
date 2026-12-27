@@ -102,6 +102,9 @@ build/partition/verify "$WEIGHTS" 4 60231 >"$trial/partition.log" 2>&1
 python3 -B tests/partition/summarize.py "$trial/partition.log"
 ```
 
+Model-backed verifier logs now contain `[engram]` timing lines from the
+Engram feeder; the summarisers skip lines that start with `[engram]`.
+
 `make test-metal` compiles the library and the pipeline table through
 the same runtime APIs as the server without loading the model or submitting
 any Metal commands.

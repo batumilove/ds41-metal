@@ -64,7 +64,7 @@ def summarize(paths):
     info,all_rows,layouts={},[],set()
     for path in paths:
         data=path.read_bytes()
-        layout,rows=parse(data.decode().splitlines())
+        layout,rows=parse([l for l in data.decode().splitlines() if not l.startswith('[engram]')])
         assert layout not in layouts
         layouts.add(layout)
         all_rows.extend(rows)

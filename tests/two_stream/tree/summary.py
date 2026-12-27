@@ -137,6 +137,6 @@ if __name__=='__main__':
     if sys.argv[1:]==['test']:
         test()
     else:
-        reports=[parse(Path(f).read_text().splitlines()) for f in sys.argv[1:]]
+        reports=[parse([l for l in Path(f).read_text().splitlines() if not l.startswith('[engram]')]) for f in sys.argv[1:]]
         assert len(reports)==len({r['layout'] for r in reports})>0
         print(json.dumps(dict(scope='Isolated four-layer alternate-leaf checks against single-token decoding and serial tree verification. Forced proposal outcomes on synthetic histories only. Totals include both execution orders except reference_steps.',reports=reports),indent=2))

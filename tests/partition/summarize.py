@@ -8,7 +8,7 @@ import sys
 
 def read(path):
     assert __debug__
-    lines=Path(path).read_text().splitlines()
+    lines=[l for l in Path(path).read_text().splitlines() if not l.startswith('[engram]')]
     header,=[x for x in lines if x.startswith('TEST ')]
     m=re.fullmatch(r'TEST partition layers=(4|40) seed=([1-9]\d*) cut=14',header)
     assert m is not None

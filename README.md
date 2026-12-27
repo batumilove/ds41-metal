@@ -82,6 +82,33 @@ the next eligible request. It cannot evict two resident sequences.
   Generation speed includes pauses. Separate counters report initial wait,
   suspended time and active time.
 
+## Server flags
+
+* `--dual-decode` enables two-stream pairing, described above.
+* `--incremental-tokenize` reuses cached prefix tokenization for appended
+  prompts. It is off by default. Production has used it since 2026-12-25
+  through the launcher. The overlap-verified splice gives token-for-token
+  equal output; on 100K-token follow-ups tokenization fell from 0.08 s to
+  0.00 s.
+* Engram fetches run on a serial feeder and work queue. Each fetch prints an
+  `[engram]` timing line to stderr (`layer`, `M`, `start_pos`, `unique`,
+  `us`, `ev`). This replaced the concurrent fetch path behind the 2026-12-23
+  GPU timeout. PR #5 contains the fix.
+
+### Draft-only flags (not deployed)
+
+Neither flag is on `main` or in production.
+
+* `--batch-decode 2` (fork PR #6, closed) enables two resident decode lanes.
+  Model-backed parity passed. An exact replay gained 1.1% over the paired
+  scheduler, which was not worth deploying.
+* `--batch-prefill 2` (fork PR #10, draft) row-packs eligible prefill chunks
+  from two resident lanes into one forward with per-row lane descriptors,
+  falling back to solo for other shapes. A `[pfpair]` decision log records
+  pairing. Parity passed. Concurrent 350-token follow-ups measured -5% A/B
+  with 6 of 12 pairs packed; engagement is limited by request arrival
+  timing. Not deployed.
+
 ## Prefix KV disk tiers
 
 Disk tiers are off by default. Assign private directories with

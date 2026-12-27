@@ -294,11 +294,15 @@ static void test_gate_single_solo() {
     req.count = uint32_t(kChunk[0][0].size());
     req.start_pos = kPos[0][0];
     req.run_key = 0xABCDEFull;
+    const auto t0 = std::chrono::steady_clock::now();
     auto d = ds41::prefill_forward_decide(&coord, e, &g, req, true,
                                           ds41::PrefillPairReason::DISABLED,
                                           [&] { return e.solo(req); }, log);
+    const double wall_us = std::chrono::duration<double, std::micro>(
+                               std::chrono::steady_clock::now() - t0).count();
     assert(d.ok && !d.forwarded_pair && !d.row_packed && d.logged);
     assert(d.reason == ds41::PrefillPairReason::NO_PEER_RESIDENT);
+    assert(d.waited_us == 0 && wall_us < 10000.0);
     assert(e.pair_calls == 0 && e.solo_calls == 1);
     assert(coord.paired_count() == 0 && coord.solo_count() == 1 && !coord.waiting());
     g.result = Gate::Result::Done;
@@ -313,6 +317,149 @@ static void test_gate_single_solo() {
                   "[pfpair] fwd=1 fallback reason=NO_PEER_RESIDENT lanes=0,-1 rows=%u,0 elapsed_us=",
                   uint32_t(kChunk[0][0].size()));
     assert(std::strstr(first, expect) == first);
+    assert(std::strstr(first, " waited_us=0\n") != nullptr);
+}
+
+static unsigned long long pfpair_waited_us(const char* line) {
+    const char* w = std::strstr(line, " waited_us=");
+    assert(w);
+    return std::strtoull(w + std::strlen(" waited_us="), nullptr, 10);
+}
+
+// (a) Two requests arriving ~10 ms apart: the first lane is still preparing
+// when the second queues at the gate; co-admission packs both within the
+// bounded wait and the packed line records the positive hold.
+static void test_gate_bounded_wait_pair() {
+    SyntheticPrefill e;
+    Gate gate(12s, 120s, 10s, 15.0, 5.0, 2, true);
+    ds41::PrefillPairCoordinator coord;
+    FILE* log = std::tmpfile();
+    assert(log);
+    ds41::PrefillPairRequest req[2];
+    for (int lane = 0; lane < 2; ++lane) {
+        req[lane].lane = lane;
+        req[lane].tokens = kChunk[lane][0].data();
+        req[lane].count = uint32_t(kChunk[lane][0].size());
+        req[lane].start_pos = kPos[lane][0];
+        req[lane].seed_mtp = false;
+        req[lane].ced_mode = 0;
+        req[lane].run_key = 0xABCDEFull;
+    }
+    ds41::PrefillForwardDecision d0{}, d1{};
+    std::thread tb([&] {
+        std::this_thread::sleep_for(10ms);
+        Guard g(gate, true, true, false, {}, false, 0);
+        assert(g.acquired && g.ticket.lane == 1);
+        e.select_lane(1);
+        std::this_thread::sleep_for(4ms);
+        d1 = ds41::prefill_forward_decide(&coord, e, &g, req[1], true,
+                                          ds41::PrefillPairReason::DISABLED,
+                                          [&] { return e.solo(req[1]); }, log);
+        g.result = Gate::Result::Done;
+    });
+    Guard g0(gate, true, true, false, {}, false, 0);
+    assert(g0.acquired && g0.ticket.lane == 0);
+    std::this_thread::sleep_for(12ms);
+    assert(gate.status().queued == 1);
+    e.select_lane(0);
+    d0 = ds41::prefill_forward_decide(&coord, e, &g0, req[0], true,
+                                      ds41::PrefillPairReason::DISABLED,
+                                      [&] { return e.solo(req[0]); }, log);
+    g0.result = Gate::Result::Done;
+    tb.join();
+    assert(d0.ok && d1.ok);
+    assert(e.pair_calls == 1);
+    assert(e.last_pair_lanes[0] == 0 && e.last_pair_lanes[1] == 1);
+    assert(coord.paired_count() == 1 && coord.solo_count() == 0 && !coord.waiting());
+    assert(d0.forwarded_pair && d1.forwarded_pair);
+    assert(d0.logged != d1.logged);
+    for (int lane = 0; lane < 2; ++lane) {
+        SyntheticPrefill one;
+        const int32_t want = one.solo(req[lane]);
+        const int32_t got = lane == 0 ? d0.next_tok : d1.next_tok;
+        assert(got == want);
+        assert(one.acc[lane] == e.acc[lane]);
+        assert(one.kv[lane] == e.kv[lane]);
+    }
+    char first[512];
+    int lines = 0;
+    capture_pfpair(log, first, sizeof first, lines);
+    std::fclose(log);
+    assert(lines == 1);
+    assert(std::strstr(first, "[pfpair] fwd=1 packed reason=NONE lanes=0,1 rows=5,3") ==
+           first);
+    const unsigned long long waited = pfpair_waited_us(first);
+    assert(waited > 0);
+    assert(waited <= uint64_t(ds41::prefill_pair_peer_wait_ms) * 1000 + 1000);
+}
+
+// (b) A request arriving 60 ms later: the first runs solo immediately, the
+// wait is not extended past the 20 ms bound, and the second runs solo too.
+static void test_gate_bounded_wait_late() {
+    SyntheticPrefill e;
+    Gate gate(12s, 120s, 10s, 15.0, 5.0, 2, true);
+    ds41::PrefillPairCoordinator coord;
+    FILE* log = std::tmpfile();
+    assert(log);
+    ds41::PrefillPairRequest req[2];
+    for (int lane = 0; lane < 2; ++lane) {
+        req[lane].lane = lane;
+        req[lane].tokens = kChunk[lane][0].data();
+        req[lane].count = uint32_t(kChunk[lane][0].size());
+        req[lane].start_pos = kPos[lane][0];
+        req[lane].seed_mtp = false;
+        req[lane].ced_mode = 0;
+        req[lane].run_key = 0xABCDEFull;
+    }
+    ds41::PrefillForwardDecision d0{}, d1{};
+    std::thread tb([&] {
+        std::this_thread::sleep_for(60ms);
+        Guard g(gate, true, true, false, {}, false, 0);
+        assert(g.acquired);
+        ds41::PrefillPairRequest q = req[0];
+        q.lane = g.ticket.lane;
+        q.tokens = kChunk[q.lane][0].data();
+        q.count = uint32_t(kChunk[q.lane][0].size());
+        e.select_lane(uint32_t(q.lane));
+        d1 = ds41::prefill_forward_decide(&coord, e, &g, q, true,
+                                          ds41::PrefillPairReason::DISABLED,
+                                          [&] { return e.solo(q); }, log);
+        g.result = Gate::Result::Done;
+    });
+    double wall_us = 0.0;
+    {
+        Guard g0(gate, true, true, false, {}, false, 0);
+        assert(g0.acquired && g0.ticket.lane == 0);
+        e.select_lane(0);
+        const auto t0 = std::chrono::steady_clock::now();
+        d0 = ds41::prefill_forward_decide(&coord, e, &g0, req[0], true,
+                                          ds41::PrefillPairReason::DISABLED,
+                                          [&] { return e.solo(req[0]); }, log);
+        wall_us = std::chrono::duration<double, std::micro>(
+                      std::chrono::steady_clock::now() - t0).count();
+        g0.result = Gate::Result::Done;
+    }
+    tb.join();
+    assert(d0.ok && d1.ok);
+    assert(d0.reason == ds41::PrefillPairReason::NO_PEER_RESIDENT);
+    assert(d1.reason == ds41::PrefillPairReason::NO_PEER_RESIDENT);
+    assert(d0.waited_us == 0);
+    assert(d0.waited_us <= uint64_t(ds41::prefill_pair_peer_wait_ms) * 1000);
+    assert(wall_us < double(ds41::prefill_pair_peer_wait_ms) * 1000.0);
+    assert(e.pair_calls == 0 && coord.paired_count() == 0);
+    assert(coord.solo_count() == 2);
+
+    char first[512];
+    int lines = 0;
+    capture_pfpair(log, first, sizeof first, lines);
+    std::fclose(log);
+    assert(lines == 2);
+    char expect[192];
+    std::snprintf(expect, sizeof expect,
+                  "[pfpair] fwd=1 fallback reason=NO_PEER_RESIDENT lanes=0,-1 rows=%u,0 elapsed_us=",
+                  uint32_t(kChunk[0][0].size()));
+    assert(std::strstr(first, expect) == first);
+    assert(pfpair_waited_us(first) == 0);
 }
 
 static void test_flag_off() {
@@ -867,6 +1014,8 @@ int main() {
         test_pair(false);
         test_gate_coadmission(true);
         test_gate_coadmission(false);
+        test_gate_bounded_wait_pair();
+        test_gate_bounded_wait_late();
         test_gate_single_solo();
         test_flag_off();
         test_pair_eligibility();

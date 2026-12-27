@@ -323,6 +323,24 @@ public:
         suspend(lk, t, Clock::now());
         return true;
     }
+    // Non-blocking probes for the bounded prefill peer wait. They never
+    // transfer ownership or mutate admission state; the caller re-runs the
+    // normal offer/acquire path and re-decides after a short slice.
+    bool prefill_peer_admitted(const Ticket& t) {
+        std::lock_guard<std::mutex> lk(mu);
+        return active == &t && suspended != nullptr;
+    }
+    bool prefill_peer_queued(const Ticket& t) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (active != &t || t.output_only || suspended) return false;
+        if (!prefill_pair || lane_capacity < 2 || t.lane < 0 || t.lane > 1 || t.decoding)
+            return false;
+        auto* p = next(Clock::now());
+        if (!p || p == &t || !p->guest_eligible) return false;
+        if (t.dual_eligible && p->dual_eligible && !compatible(t, *p)) return false;
+        if (p->lane < 0 && lane_owner[0] && lane_owner[1]) return false;
+        return true;
+    }
     // Transfer ownership between two resident lanes during prefill. Both
     // lanes must hold distinct resident slots and neither may be decoding.
     // With --batch-prefill 2 an active prefill lane whose proposal is pending

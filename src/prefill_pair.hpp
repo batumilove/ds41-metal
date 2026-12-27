@@ -17,10 +17,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <optional>
+#include <thread>
 #include <utility>
 
 namespace ds41 {
+
+// Bounded hold for a prefill peer under --batch-prefill 2. When a forward
+// would fall back because an admitted peer is not ready, or a compatible
+// queued request has not been admitted yet, the lane waits at most this long
+// in short slices, re-checking the gate and re-deciding. Solo requests (no
+// admitted/queued peer) never wait.
+inline constexpr uint32_t prefill_pair_peer_wait_ms = 20;
+inline constexpr auto prefill_pair_peer_wait_slice = std::chrono::microseconds(250);
 
 // Closed set of [pfpair] reason codes. NONE is only used by a packed forward;
 // every fallback carries exactly one of these codes.
@@ -238,6 +248,8 @@ struct PrefillPairResult {
     PrefillPairReason reason = PrefillPairReason::DISABLED;
     int peer_lane = -1;
     uint32_t peer_rows = 0;
+    uint64_t waited_us = 0;        // bounded hold before this pair executed
+    bool declined = false;         // offered to a peer but not consumed
     bool valid() const { return status != NotPaired; }
 };
 
@@ -247,6 +259,8 @@ class PrefillPairCoordinator {
         PrefillPairResult result{};
         PrefillPairReason reject = PrefillPairReason::NONE;
         bool executed = false;
+        uint64_t wait_base_us = 0;
+        std::chrono::steady_clock::time_point t0{};
     };
     // Only the current RequestGate owner touches pending. RequestGate's mutex
     // orders the handoff between the two resident lanes.
@@ -287,7 +301,8 @@ public:
     }
 
     template<class Engine>
-    PrefillPairResult begin(Engine& eng, GateGuard& guard, const PrefillPairRequest& req) {
+    PrefillPairResult begin(Engine& eng, GateGuard& guard, const PrefillPairRequest& req,
+                            uint64_t prior_wait_us = 0, bool account = true) {
         PrefillPairResult none;
         const auto& t = guard.ticket;
         if (eng.cfg.batch_prefill < 2u || !guard.acquired || t.lane < 0 || t.lane > 1 ||
@@ -301,11 +316,16 @@ public:
         // on their own thread so configure()'s settings match.
         if (pending && !pending->executed && pending->req.lane != req.lane) {
             if (pending->req.run_key != req.run_key) {
-                ++declined;
+                if (account) ++declined;
                 pending->reject = PrefillPairReason::MIXED_MISMATCH;
                 none.reason = PrefillPairReason::MIXED_MISMATCH;
+                none.declined = true;
                 return none;
             }
+            const double waited_now = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - pending->t0).count();
+            const uint64_t waited = pending->wait_base_us +
+                uint64_t(waited_now < 0.0 ? 0.0 : waited_now + 0.5);
             PrefillPairOutcome out = eng.forward_prefill_pair(pending->req, req);
             const PrefillPairReason reason = out.row_packed
                 ? PrefillPairReason::NONE
@@ -319,6 +339,7 @@ public:
             pending->result.reason = reason;
             pending->result.peer_lane = req.lane;
             pending->result.peer_rows = req.count;
+            pending->result.waited_us = waited;
             pending->executed = true;
             ++paired_calls;
             if (out.blocker) ++fallbacks;
@@ -331,11 +352,12 @@ public:
             mine.reason = reason;
             mine.peer_lane = pending->req.lane;
             mine.peer_rows = pending->req.count;
+            mine.waited_us = waited;
             return mine;
         }
         // A peer's executed proposal is waiting for that peer to resume.
         if (pending && pending->req.lane != req.lane) {
-            ++solo_chunks;
+            if (account) ++solo_chunks;
             none.reason = PrefillPairReason::PEER_NOT_READY;
             return none;
         }
@@ -344,6 +366,8 @@ public:
 
         pending.emplace();
         pending->req = req;
+        pending->wait_base_us = prior_wait_us;
+        pending->t0 = std::chrono::steady_clock::now();
         PrefillPairReason handoff_reason = PrefillPairReason::DISABLED;
         const bool offered = handoff(eng, guard, handoff_reason);
         if (pending && pending->req.lane == req.lane) {
@@ -352,15 +376,23 @@ public:
             const PrefillPairReason reject = pending->reject;
             pending.reset();
             if (executed) return result;
-            if (offered && reject == PrefillPairReason::NONE) ++declined;
+            if (offered && reject == PrefillPairReason::NONE) {
+                if (account) ++declined;
+                none.declined = true;
+            }
             none.reason = reject != PrefillPairReason::NONE
                 ? reject
                 : (offered ? PrefillPairReason::PEER_NOT_READY : handoff_reason);
         } else {
             none.reason = offered ? PrefillPairReason::PEER_NOT_READY : handoff_reason;
         }
-        ++solo_chunks;
+        if (account) ++solo_chunks;
         return none;
+    }
+
+    void note_solo_fallback(bool declined_offer) {
+        if (declined_offer) ++declined;
+        ++solo_chunks;
     }
 
     uint64_t paired_count() const { return paired_calls.load(std::memory_order_relaxed); }
@@ -375,17 +407,19 @@ struct PrefillForwardDecision {
     bool row_packed = false;
     bool forwarded_pair = false;
     PrefillPairReason reason = PrefillPairReason::DISABLED;
+    uint64_t waited_us = 0;
     bool logged = false;
 };
 
 inline void prefill_pair_log(FILE* out, uint64_t fwd, bool packed, PrefillPairReason reason,
                              int lane_a, int lane_b, uint32_t rows_a, uint32_t rows_b,
-                             double elapsed_us) {
+                             double elapsed_us, double waited_us = 0.0) {
     if (!out) return;
     const long long us = (long long)(elapsed_us < 0.0 ? 0.0 : elapsed_us + 0.5);
-    std::fprintf(out, "[pfpair] fwd=%llu %s reason=%s lanes=%d,%d rows=%u,%u elapsed_us=%lld\n",
+    const long long w = (long long)(waited_us < 0.0 ? 0.0 : waited_us + 0.5);
+    std::fprintf(out, "[pfpair] fwd=%llu %s reason=%s lanes=%d,%d rows=%u,%u elapsed_us=%lld waited_us=%lld\n",
                  (unsigned long long)fwd, packed ? "packed" : "fallback",
-                 prefill_pair_reason_code(reason), lane_a, lane_b, rows_a, rows_b, us);
+                 prefill_pair_reason_code(reason), lane_a, lane_b, rows_a, rows_b, us, w);
     std::fflush(out);
 }
 
@@ -400,6 +434,12 @@ inline uint64_t prefill_pair_standalone_fwd() {
 // serial fallback) or returns NotPaired with its own reason and the solo
 // forward runs. Exactly one [pfpair] line is logged per logged forward
 // decision; a proposer resumed by its peer's forward is not logged twice.
+//
+// Bounded peer wait: a PEER_NOT_READY decision while a resident peer lane is
+// admitted, or a NO_PEER_RESIDENT decision while a compatible request is
+// queued at the gate, is retried in short slices up to
+// prefill_pair_peer_wait_ms. The wait is logged as waited_us. A solo request
+// (no admitted or queued peer) never waits and forwards immediately.
 template<class Engine, class SoloForward>
 inline PrefillForwardDecision prefill_forward_decide(
     PrefillPairCoordinator* coord, Engine& eng, GateGuard* guard,
@@ -426,10 +466,33 @@ inline PrefillForwardDecision prefill_forward_decide(
         d.reason = blocked_reason;
         d.logged = true;
         prefill_pair_log(log_out, fwd, false, blocked_reason, req.lane, -1,
-                         req.count, 0, us);
+                         req.count, 0, us, 0.0);
         return d;
     }
-    const PrefillPairResult r = coord->begin(eng, *guard, req);
+    const auto wait_t0 = std::chrono::steady_clock::now();
+    const auto deadline = wait_t0 + std::chrono::milliseconds(prefill_pair_peer_wait_ms);
+    PrefillPairResult r;
+    uint64_t prior_us = 0;
+    for (;;) {
+        r = coord->begin(eng, *guard, req, prior_us, false);
+        if (r.valid()) break;
+        const auto now = std::chrono::steady_clock::now();
+        bool waitable = false;
+        if (r.reason == PrefillPairReason::PEER_NOT_READY)
+            waitable = guard->gate.prefill_peer_admitted(guard->ticket);
+        else if (r.reason == PrefillPairReason::NO_PEER_RESIDENT)
+            waitable = guard->gate.prefill_peer_queued(guard->ticket);
+        if (!waitable || now >= deadline) {
+            coord->note_solo_fallback(r.declined);
+            break;
+        }
+        const auto remain = deadline - now;
+        const auto slice = remain < prefill_pair_peer_wait_slice ? remain
+                                                                  : prefill_pair_peer_wait_slice;
+        std::this_thread::sleep_for(slice);
+        prior_us = uint64_t(std::chrono::duration<double, std::micro>(
+                                std::chrono::steady_clock::now() - wait_t0).count());
+    }
     if (r.valid()) {
         d.ok = r.status == PrefillPairResult::Done;
         d.next_tok = d.ok ? r.next_tok : -1;
@@ -445,7 +508,7 @@ inline PrefillForwardDecision prefill_forward_decide(
             }
             d.logged = true;
             prefill_pair_log(log_out, coord->next_forward_index(), r.row_packed, d.reason,
-                             a, b, ra, rb, r.gpu_ms * 1000.0);
+                             a, b, ra, rb, r.gpu_ms * 1000.0, double(r.waited_us));
         }
         return d;
     }
@@ -453,12 +516,15 @@ inline PrefillForwardDecision prefill_forward_decide(
     const int32_t ret = solo();
     const double us = std::chrono::duration<double, std::micro>(
                           std::chrono::steady_clock::now() - t0).count();
+    const double waited_us = std::chrono::duration<double, std::micro>(
+                                 t0 - wait_t0).count();
     const uint64_t fwd = coord->next_forward_index();
     d.ok = ret >= 0;
     d.next_tok = ret;
     d.reason = r.reason;
+    d.waited_us = uint64_t(waited_us < 0.0 ? 0.0 : waited_us + 0.5);
     d.logged = true;
-    prefill_pair_log(log_out, fwd, false, d.reason, req.lane, -1, req.count, 0, us);
+    prefill_pair_log(log_out, fwd, false, d.reason, req.lane, -1, req.count, 0, us, waited_us);
     return d;
 }
 

@@ -137,6 +137,37 @@ coordinator never saw a pair. With `--batch-prefill 2` this is fixed in
   ordinary chunk-boundary handoffs. A failed lane selection reports
   `lane_select_failed` (`src/server.mm:942`) instead of corrupting state.
 
+## Bounded gate timing (peer wait and earlier admission)
+
+Two bounded timing changes raise pair engagement without new kernels:
+
+- **Bounded peer wait** (`prefill_pair_peer_wait_ms = 20`,
+  `src/prefill_pair.hpp:32`): in `prefill_forward_decide()`
+  (`src/prefill_pair.hpp:444`) a decision that would log `PEER_NOT_READY`
+  while `RequestGate::prefill_peer_admitted()` (`src/request_gate.hpp:329`)
+  reports a resident peer lane is held for at most 20 ms in 250 us slices,
+  re-checking the gate and re-deciding through `PrefillPairCoordinator::begin()`
+  (`src/prefill_pair.hpp:304`, retry accounting via
+  `note_solo_fallback()` at `src/prefill_pair.hpp:393`). If the peer becomes
+  ready inside the bound the pair packs; otherwise the exact existing serial
+  fallback runs. Solo requests (no admitted peer) never wait and forward
+  immediately (`waited_us=0`).
+- **Earlier admission** (`RequestGate::prefill_peer_queued()`,
+  `src/request_gate.hpp:333`): when the decision would log
+  `NO_PEER_RESIDENT` and a compatible resident/queued peer is present, the
+  wait loop re-runs `RequestGate::pair_offer_prefill()`
+  (`src/request_gate.hpp:351`) so the queued request is assigned the resident
+  peer lane before the first lane's forward starts, then re-decides within the
+  same 20 ms bound. Admission caps (lane capacity 2, state admission limit,
+  fleet refusal), the dual compatibility key, decode lane rules and `guest_eligible`
+  are unchanged; if no peer can be admitted, the exact solo fallback runs
+  immediately.
+- The wait is visible as `waited_us=<us>` on every `[pfpair]` line
+  (`prefill_pair_log()` at `src/prefill_pair.hpp:414`) and in
+  `PrefillForwardDecision::waited_us`; `elapsed_us` still measures only the
+  forward itself. The server decision call sites are unchanged
+  (`src/server.mm:1660`, `src/server.mm:1712`).
+
 All three outcomes remain exact: packed forward, engine serial fallback for
 ineligible pairs, and solo forward for a single request (or an incompatible
 peer). `PrefillPairCoordinator::begin()` (`src/prefill_pair.hpp:290`) returns
@@ -153,7 +184,7 @@ each chunk at `src/server.mm:1660` and for the remaining single-token tail at
 token):
 
 ```
-[pfpair] fwd=<n> packed|fallback reason=<code> lanes=<a,b> rows=<r1,r2> elapsed_us=<us>
+[pfpair] fwd=<n> packed|fallback reason=<code> lanes=<a,b> rows=<r1,r2> elapsed_us=<us> waited_us=<us>
 ```
 
 - `fwd=<n>` is a monotonic decision sequence number (`PrefillPairCoordinator::
@@ -171,6 +202,12 @@ token):
   row-packed forward (or both serial fallback forwards) as measured around
   `forward_prefill_pair()`, or the solo `eng.forward()` call. It excludes the
   pre-forward tokenization/prefix restore.
+- `waited_us` is the bounded peer hold charged to the decision (see below).
+  For a packed pair it is the time from the proposer's pending proposal to
+  the peer's `forward_prefill_pair()` start, plus any wait slices before the
+  proposal was admitted; for a solo fallback it is the total bounded wait
+  before the solo forward. It is `0` for immediate forwards (flag-off paths
+  emit no line).
 - The format is emitted by `prefill_pair_log()` (`src/prefill_pair.hpp:381`)
   to stdout with a flush; flag-off runs emit no `[pfpair]` lines.
 
@@ -233,10 +270,18 @@ solo reference) and flag-off `NotPaired`. New tests:
   either forward starts, outputs/KV equal the serial reference, and exactly
   one `[pfpair] fwd=1 packed reason=NONE lanes=0,1 rows=5,3 elapsed_us=...`
   line (or `fallback reason=DISABLED` for the synthetic blocker) is captured.
+- `test_gate_bounded_wait_pair`: two requests arriving ~10 ms apart; the
+  second queues while the first is still preparing, co-admission packs both,
+  and the packed `[pfpair]` line carries `packed reason=NONE lanes=0,1
+  rows=5,3` with `0 < waited_us <= prefill_pair_peer_wait_ms`.
+- `test_gate_bounded_wait_late`: a request arriving 60 ms later; the first
+  runs solo immediately with `waited_us == 0` and the decision wall time stays
+  below the 20 ms bound (no unbounded wait); the second also runs solo.
 - `test_gate_single_solo`: one prefill request with no peer stays solo:
-  `pair_calls == 0`, `prefill_pair_solo` increments, and the captured line is
+  `pair_calls == 0`, `prefill_pair_solo` increments, the decision wall time
+  stays under 10 ms, `waited_us == 0`, and the captured line is
   `[pfpair] fwd=1 fallback reason=NO_PEER_RESIDENT lanes=0,-1 rows=5,0
-  elapsed_us=...`.
+  elapsed_us=... waited_us=0`.
 - `test_production_blockers`: checks `prefill_pair_blockers().supported` and
   invalid-pair rejection.
 
@@ -287,11 +332,18 @@ confirmed by the model-backed verifiers before enabling in production.
    increments for every paired chunk and `prefill_pair_fallbacks == 0` on
    the B=2 run (otherwise the measurement is still the serial path).
    Optionally add `[layer]` timing totals from the diagnostic build.
-4. A/B expectation with gate co-admission (window-5 rerun): two concurrent
-   ~330-token follow-ups: per-pair wall from ~1.16 s to ~0.83 s; two
-   ~1,680-token follow-ups on cached prefixes: per-pair wall from ~3.46 s
-   to ~2.9 s. The paired forward pays the fixed L0-19/L20-39 cost once for
-   both lanes instead of once per lane, so the second lane's fixed cost
-   disappears. **Stop if the second lane's fixed-cost saving does not appear**:
-   report the measured solo vs batched prefill wall, paired/fallback
-   counters and logs; do not enable the flag or claim the speedup.
+4. A/B expectation after bounded gate timing (window-6 rerun): engagement
+   should rise from the measured 6/12 concurrent pairs toward most pairs
+   (target >=9-10/12) as the 8 follow-up `PEER_NOT_READY` and 4
+   `NO_PEER_RESIDENT` main-chunk fallbacks shrink to mostly `CED_PHASE`/
+   `COUNT_LE12` priming and tail entries; the packed line now also carries
+   `waited_us` (<~20 ms for waits that resolved, remainder of the 20 ms bound
+   for misses). With most pairs packed, the round wall should move from
+   -2.7% (large) / -3.8% (small) toward the window-6 ceiling: about -20%
+   (~2.4 s) for the agent-sized ~350-token shape and about -11% (~6.5 s) for
+   the ~1,680-token shape (optimistic compound ceiling ~-28% / ~-17%). The
+   per-pair packed-forward saving itself is unchanged (-24% small, -11%
+   large). Stop and do not deploy if engagement stays near half or the
+   median round-wall gain stays in the 3-5% range; report paired/fallback
+   counters, `[pfpair]` reasons/`waited_us`, identical `new_tokens`, and
+   restored production.

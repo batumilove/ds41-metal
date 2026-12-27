@@ -12,11 +12,60 @@
 
 #include "request_gate.hpp"
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
+#include <utility>
 
 namespace ds41 {
+
+// Closed set of [pfpair] reason codes. NONE is only used by a packed forward;
+// every fallback carries exactly one of these codes.
+enum class PrefillPairReason : uint8_t {
+    NONE,
+    NO_PEER_RESIDENT,
+    PEER_NOT_READY,
+    COUNT_LE12,
+    COUNT_GT4095,
+    MIXED_MISMATCH,
+    MTP_STATE,
+    CED_PHASE,
+    DISABLED,
+    SPARE_STATE,
+};
+
+inline const char* prefill_pair_reason_code(PrefillPairReason r) {
+    switch (r) {
+        case PrefillPairReason::NONE: return "NONE";
+        case PrefillPairReason::NO_PEER_RESIDENT: return "NO_PEER_RESIDENT";
+        case PrefillPairReason::PEER_NOT_READY: return "PEER_NOT_READY";
+        case PrefillPairReason::COUNT_LE12: return "COUNT_LE12";
+        case PrefillPairReason::COUNT_GT4095: return "COUNT_GT4095";
+        case PrefillPairReason::MIXED_MISMATCH: return "MIXED_MISMATCH";
+        case PrefillPairReason::MTP_STATE: return "MTP_STATE";
+        case PrefillPairReason::CED_PHASE: return "CED_PHASE";
+        case PrefillPairReason::DISABLED: return "DISABLED";
+        case PrefillPairReason::SPARE_STATE: return "SPARE_STATE";
+    }
+    return "DISABLED";
+}
+
+inline PrefillPairReason prefill_pair_reason_from_blocker(const char* blocker) {
+    if (!blocker || !*blocker) return PrefillPairReason::DISABLED;
+    if (std::strstr(blocker, "count <= 12")) return PrefillPairReason::COUNT_LE12;
+    if (std::strstr(blocker, "count > 4095") || std::strstr(blocker, "checkpoint threshold"))
+        return PrefillPairReason::COUNT_GT4095;
+    if (std::strstr(blocker, "CED")) return PrefillPairReason::CED_PHASE;
+    if (std::strstr(blocker, "MTP state")) return PrefillPairReason::MTP_STATE;
+    if (std::strstr(blocker, "spare lane KV")) return PrefillPairReason::SPARE_STATE;
+    if (std::strstr(blocker, "engine options") || std::strstr(blocker, "bounds") ||
+        std::strstr(blocker, "invalid prefill pair"))
+        return PrefillPairReason::MIXED_MISMATCH;
+    return PrefillPairReason::DISABLED;
+}
 
 struct PrefillPairRequest {
     int32_t lane = -1;          // stable resident lane id: 0 or 1
@@ -181,6 +230,14 @@ struct PrefillPairResult {
     enum Status { NotPaired, Done, Failed } status = NotPaired;
     int32_t next_tok = 0;
     double gpu_ms = 0;
+    bool row_packed = false;
+    // True only on the caller that actually ran forward_prefill_pair(); the
+    // proposer resumed with the stored outcome returns false so the single
+    // [pfpair] line is emitted once per pair forward.
+    bool forwarded = false;
+    PrefillPairReason reason = PrefillPairReason::DISABLED;
+    int peer_lane = -1;
+    uint32_t peer_rows = 0;
     bool valid() const { return status != NotPaired; }
 };
 
@@ -188,6 +245,7 @@ class PrefillPairCoordinator {
     struct Proposal {
         PrefillPairRequest req;
         PrefillPairResult result{};
+        PrefillPairReason reject = PrefillPairReason::NONE;
         bool executed = false;
     };
     // Only the current RequestGate owner touches pending. RequestGate's mutex
@@ -197,23 +255,46 @@ class PrefillPairCoordinator {
     std::atomic<uint64_t> fallbacks{0};
     std::atomic<uint64_t> declined{0};
     std::atomic<uint64_t> solo_chunks{0};
+    std::atomic<uint64_t> fwd_seq{0};
+
+    static PrefillPairReason reason_from_offer(RequestGate::PrefillOffer offer) {
+        switch (offer) {
+            case RequestGate::PrefillOffer::Offered: return PrefillPairReason::NONE;
+            case RequestGate::PrefillOffer::NoPeer: return PrefillPairReason::NO_PEER_RESIDENT;
+            case RequestGate::PrefillOffer::PeerNotReady: return PrefillPairReason::PEER_NOT_READY;
+            case RequestGate::PrefillOffer::Mismatch: return PrefillPairReason::MIXED_MISMATCH;
+            case RequestGate::PrefillOffer::Disabled: return PrefillPairReason::DISABLED;
+        }
+        return PrefillPairReason::DISABLED;
+    }
 
     template<class Engine>
-    static bool handoff(Engine& eng, GateGuard& guard) {
-        if (!guard.gate.pair_offer_prefill(guard.ticket)) return false;
+    static bool handoff(Engine& eng, GateGuard& guard, PrefillPairReason& reason) {
+        const auto offer = guard.gate.pair_offer_prefill(guard.ticket);
+        if (offer != RequestGate::PrefillOffer::Offered) {
+            reason = reason_from_offer(offer);
+            return false;
+        }
         if (!eng.select_lane(uint32_t(guard.ticket.lane))) std::abort();
+        reason = PrefillPairReason::NONE;
         return true;
     }
 
 public:
     bool waiting() const { return pending.has_value(); }
+    uint64_t next_forward_index() {
+        return fwd_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
 
     template<class Engine>
     PrefillPairResult begin(Engine& eng, GateGuard& guard, const PrefillPairRequest& req) {
+        PrefillPairResult none;
         const auto& t = guard.ticket;
         if (eng.cfg.batch_prefill < 2u || !guard.acquired || t.lane < 0 || t.lane > 1 ||
-            int32_t(req.lane) != t.lane || !req.tokens || req.count == 0)
-            return {};
+            int32_t(req.lane) != t.lane || !req.tokens || req.count == 0) {
+            none.reason = PrefillPairReason::DISABLED;
+            return none;
+        }
 
         // The peer published a chunk and yielded. Consume both chunks unless
         // their per-request engine options differ; mismatched options must run
@@ -221,12 +302,23 @@ public:
         if (pending && !pending->executed && pending->req.lane != req.lane) {
             if (pending->req.run_key != req.run_key) {
                 ++declined;
-                return {};
+                pending->reject = PrefillPairReason::MIXED_MISMATCH;
+                none.reason = PrefillPairReason::MIXED_MISMATCH;
+                return none;
             }
             PrefillPairOutcome out = eng.forward_prefill_pair(pending->req, req);
-            pending->result.status = out.ok[0] ? PrefillPairResult::Done : PrefillPairResult::Failed;
+            const PrefillPairReason reason = out.row_packed
+                ? PrefillPairReason::NONE
+                : prefill_pair_reason_from_blocker(out.blocker);
+            pending->result.status = out.ok[0] ? PrefillPairResult::Done
+                                               : PrefillPairResult::Failed;
             pending->result.next_tok = out.next_tok[0];
             pending->result.gpu_ms = out.gpu_ms;
+            pending->result.row_packed = out.row_packed;
+            pending->result.forwarded = false;
+            pending->result.reason = reason;
+            pending->result.peer_lane = req.lane;
+            pending->result.peer_rows = req.count;
             pending->executed = true;
             ++paired_calls;
             if (out.blocker) ++fallbacks;
@@ -234,28 +326,41 @@ public:
             mine.status = out.ok[1] ? PrefillPairResult::Done : PrefillPairResult::Failed;
             mine.next_tok = out.next_tok[1];
             mine.gpu_ms = out.gpu_ms;
+            mine.row_packed = out.row_packed;
+            mine.forwarded = true;
+            mine.reason = reason;
+            mine.peer_lane = pending->req.lane;
+            mine.peer_rows = pending->req.count;
             return mine;
         }
         // A peer's executed proposal is waiting for that peer to resume.
         if (pending && pending->req.lane != req.lane) {
             ++solo_chunks;
-            return {};
+            none.reason = PrefillPairReason::PEER_NOT_READY;
+            return none;
         }
         // Our own proposal returned without a peer consuming it.
         if (pending) pending.reset();
 
         pending.emplace();
         pending->req = req;
-        const bool offered = handoff(eng, guard);
+        PrefillPairReason handoff_reason = PrefillPairReason::DISABLED;
+        const bool offered = handoff(eng, guard, handoff_reason);
         if (pending && pending->req.lane == req.lane) {
             const bool executed = pending->executed;
             PrefillPairResult result = pending->result;
+            const PrefillPairReason reject = pending->reject;
             pending.reset();
             if (executed) return result;
-            if (offered) ++declined;
+            if (offered && reject == PrefillPairReason::NONE) ++declined;
+            none.reason = reject != PrefillPairReason::NONE
+                ? reject
+                : (offered ? PrefillPairReason::PEER_NOT_READY : handoff_reason);
+        } else {
+            none.reason = offered ? PrefillPairReason::PEER_NOT_READY : handoff_reason;
         }
         ++solo_chunks;
-        return {};
+        return none;
     }
 
     uint64_t paired_count() const { return paired_calls.load(std::memory_order_relaxed); }
@@ -263,5 +368,98 @@ public:
     uint64_t declined_count() const { return declined.load(std::memory_order_relaxed); }
     uint64_t solo_count() const { return solo_chunks.load(std::memory_order_relaxed); }
 };
+
+struct PrefillForwardDecision {
+    bool ok = false;
+    int32_t next_tok = 0;
+    bool row_packed = false;
+    bool forwarded_pair = false;
+    PrefillPairReason reason = PrefillPairReason::DISABLED;
+    bool logged = false;
+};
+
+inline void prefill_pair_log(FILE* out, uint64_t fwd, bool packed, PrefillPairReason reason,
+                             int lane_a, int lane_b, uint32_t rows_a, uint32_t rows_b,
+                             double elapsed_us) {
+    if (!out) return;
+    const long long us = (long long)(elapsed_us < 0.0 ? 0.0 : elapsed_us + 0.5);
+    std::fprintf(out, "[pfpair] fwd=%llu %s reason=%s lanes=%d,%d rows=%u,%u elapsed_us=%lld\n",
+                 (unsigned long long)fwd, packed ? "packed" : "fallback",
+                 prefill_pair_reason_code(reason), lane_a, lane_b, rows_a, rows_b, us);
+    std::fflush(out);
+}
+
+inline uint64_t prefill_pair_standalone_fwd() {
+    static std::atomic<uint64_t> seq{0};
+    return seq.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+// The single decision point for every prefill forward under --batch-prefill 2.
+// candidate=false carries a closed-set blocked_reason and runs the exact solo
+// forward; otherwise the coordinator either consumes a pair forward (packed or
+// serial fallback) or returns NotPaired with its own reason and the solo
+// forward runs. Exactly one [pfpair] line is logged per logged forward
+// decision; a proposer resumed by its peer's forward is not logged twice.
+template<class Engine, class SoloForward>
+inline PrefillForwardDecision prefill_forward_decide(
+    PrefillPairCoordinator* coord, Engine& eng, GateGuard* guard,
+    const PrefillPairRequest& req, bool candidate, PrefillPairReason blocked_reason,
+    SoloForward&& solo, FILE* log_out = stdout) {
+    PrefillForwardDecision d;
+    if (eng.cfg.batch_prefill < 2u) {
+        const int32_t ret = solo();
+        d.ok = ret >= 0;
+        d.next_tok = ret;
+        d.reason = PrefillPairReason::DISABLED;
+        return d;
+    }
+    const bool try_pair = candidate && coord && guard;
+    if (!try_pair) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int32_t ret = solo();
+        const double us = std::chrono::duration<double, std::micro>(
+                              std::chrono::steady_clock::now() - t0).count();
+        const uint64_t fwd = coord ? coord->next_forward_index()
+                                   : prefill_pair_standalone_fwd();
+        d.ok = ret >= 0;
+        d.next_tok = ret;
+        d.reason = blocked_reason;
+        d.logged = true;
+        prefill_pair_log(log_out, fwd, false, blocked_reason, req.lane, -1,
+                         req.count, 0, us);
+        return d;
+    }
+    const PrefillPairResult r = coord->begin(eng, *guard, req);
+    if (r.valid()) {
+        d.ok = r.status == PrefillPairResult::Done;
+        d.next_tok = d.ok ? r.next_tok : -1;
+        d.forwarded_pair = true;
+        d.row_packed = r.row_packed;
+        d.reason = r.row_packed ? PrefillPairReason::NONE : r.reason;
+        if (r.forwarded) {
+            int a = req.lane, b = r.peer_lane;
+            uint32_t ra = req.count, rb = r.peer_rows;
+            if (b >= 0 && b < a) {
+                std::swap(a, b);
+                std::swap(ra, rb);
+            }
+            d.logged = true;
+            prefill_pair_log(log_out, coord->next_forward_index(), r.row_packed, d.reason,
+                             a, b, ra, rb, r.gpu_ms * 1000.0);
+        }
+        return d;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const int32_t ret = solo();
+    const double us = std::chrono::duration<double, std::micro>(
+                          std::chrono::steady_clock::now() - t0).count();
+    const uint64_t fwd = coord->next_forward_index();
+    d.ok = ret >= 0;
+    d.next_tok = ret;
+    d.reason = r.reason;
+    d.logged = true;
+    prefill_pair_log(log_out, fwd, false, d.reason, req.lane, -1, req.count, 0, us);
+    return d;
+}
 
 } // namespace ds41

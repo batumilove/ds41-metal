@@ -24,6 +24,8 @@ struct SyntheticPrefill {
     uint32_t current_lane_id = 0;
     bool row_packed = true;
     uint64_t pair_calls = 0;
+    uint64_t solo_calls = 0;
+    int last_pair_lanes[2] = {-1, -1};
     int32_t acc[2] = {0x1234, 0x5678};
     std::map<uint32_t, int32_t> kv[2];
 
@@ -41,6 +43,7 @@ struct SyntheticPrefill {
     }
     int32_t solo(const ds41::PrefillPairRequest& r) {
         assert(r.lane == 0 || r.lane == 1);
+        ++solo_calls;
         for (uint32_t i = 0; i < r.count; ++i)
             apply_row(uint32_t(r.lane), r.start_pos + i, r.tokens[i]);
         return acc[r.lane];
@@ -48,6 +51,8 @@ struct SyntheticPrefill {
     ds41::PrefillPairOutcome forward_prefill_pair(const ds41::PrefillPairRequest& first,
                                                   const ds41::PrefillPairRequest& second) {
         ++pair_calls;
+        last_pair_lanes[0] = first.lane;
+        last_pair_lanes[1] = second.lane;
         ds41::PrefillPairOutcome out;
         assert(first.lane != second.lane && first.run_key == second.run_key);
         if (!row_packed) {
@@ -178,6 +183,136 @@ static void test_pair(bool row_packed) {
     // with its stored outcome and the active lane consumes its own half.
     assert(got.paired[0][1] && got.paired[1][0]);
     (void)row_packed;
+}
+
+static void capture_pfpair(FILE* log, char* first, size_t cap, int& lines) {
+    std::rewind(log);
+    char line[512];
+    lines = 0;
+    if (cap) first[0] = '\0';
+    while (std::fgets(line, sizeof line, log)) {
+        if (!std::strstr(line, "[pfpair]")) continue;
+        if (lines == 0 && cap) {
+            std::strncpy(first, line, cap - 1);
+            first[cap - 1] = '\0';
+        }
+        ++lines;
+    }
+}
+
+static void test_gate_coadmission(bool row_packed) {
+    SyntheticPrefill e;
+    e.row_packed = row_packed;
+    Gate gate(12s, 120s, 10s, 15.0, 5.0, 2, true);
+    ds41::PrefillPairCoordinator coord;
+    FILE* log = std::tmpfile();
+    assert(log);
+    ds41::PrefillPairRequest req[2];
+    for (int lane = 0; lane < 2; ++lane) {
+        req[lane].lane = lane;
+        req[lane].tokens = kChunk[lane][0].data();
+        req[lane].count = uint32_t(kChunk[lane][0].size());
+        req[lane].start_pos = kPos[lane][0];
+        req[lane].seed_mtp = false;
+        req[lane].ced_mode = 0;
+        req[lane].run_key = 0xABCDEFull;
+    }
+    ds41::PrefillForwardDecision d1{}, d2{};
+    std::thread tb([&] {
+        Guard g(gate, true, true, false, {}, false, 0);
+        assert(g.acquired && g.ticket.lane == 1);
+        e.select_lane(1);
+        d2 = ds41::prefill_forward_decide(&coord, e, &g, req[1], true,
+                                          ds41::PrefillPairReason::DISABLED,
+                                          [&] { return e.solo(req[1]); }, log);
+        g.result = Gate::Result::Done;
+    });
+    Guard g0(gate, true, true, false, {}, false, 0);
+    assert(g0.acquired && g0.ticket.lane == 0);
+    for (int i = 0; i < 2000 && gate.status().queued != 1; ++i)
+        std::this_thread::sleep_for(1ms);
+    assert(gate.status().queued == 1);
+    e.select_lane(0);
+    d1 = ds41::prefill_forward_decide(&coord, e, &g0, req[0], true,
+                                      ds41::PrefillPairReason::DISABLED,
+                                      [&] { return e.solo(req[0]); }, log);
+    g0.result = Gate::Result::Done;
+    tb.join();
+    assert(d1.ok && d2.ok);
+
+    assert(e.pair_calls == 1);
+    assert(e.last_pair_lanes[0] == 0 && e.last_pair_lanes[1] == 1);
+    assert(coord.paired_count() == 1 && coord.solo_count() == 0 && !coord.waiting());
+    assert(d1.forwarded_pair && d2.forwarded_pair);
+    assert(d1.logged != d2.logged);
+    if (row_packed) {
+        assert(e.solo_calls == 0);
+        assert(coord.fallback_count() == 0);
+        assert(d1.row_packed && d2.row_packed);
+    } else {
+        assert(coord.fallback_count() == 1);
+        assert(!d1.row_packed && !d2.row_packed);
+    }
+
+    for (int lane = 0; lane < 2; ++lane) {
+        SyntheticPrefill one;
+        one.row_packed = row_packed;
+        const int32_t want = one.solo(req[lane]);
+        const int32_t got = lane == 0 ? d1.next_tok : d2.next_tok;
+        assert(got == want);
+        assert(one.acc[lane] == e.acc[lane]);
+        assert(one.kv[lane] == e.kv[lane]);
+    }
+
+    char first[512];
+    int lines = 0;
+    capture_pfpair(log, first, sizeof first, lines);
+    std::fclose(log);
+    assert(lines == 1);
+    char expect[192];
+    std::snprintf(expect, sizeof expect,
+                  "[pfpair] fwd=1 %s reason=%s lanes=0,1 rows=%u,%u elapsed_us=",
+                  row_packed ? "packed" : "fallback",
+                  row_packed ? "NONE" : "DISABLED",
+                  uint32_t(kChunk[0][0].size()), uint32_t(kChunk[1][0].size()));
+    assert(std::strstr(first, expect) == first);
+    if (row_packed) assert(std::strstr(first, "packed reason=NONE") != nullptr);
+}
+
+static void test_gate_single_solo() {
+    SyntheticPrefill e;
+    Gate gate(12s, 120s, 10s, 15.0, 5.0, 2, true);
+    ds41::PrefillPairCoordinator coord;
+    FILE* log = std::tmpfile();
+    assert(log);
+    Guard g(gate, true, true, false, {}, false, 0);
+    assert(g.acquired && g.ticket.lane == 0);
+    e.select_lane(0);
+    ds41::PrefillPairRequest req;
+    req.lane = 0;
+    req.tokens = kChunk[0][0].data();
+    req.count = uint32_t(kChunk[0][0].size());
+    req.start_pos = kPos[0][0];
+    req.run_key = 0xABCDEFull;
+    auto d = ds41::prefill_forward_decide(&coord, e, &g, req, true,
+                                          ds41::PrefillPairReason::DISABLED,
+                                          [&] { return e.solo(req); }, log);
+    assert(d.ok && !d.forwarded_pair && !d.row_packed && d.logged);
+    assert(d.reason == ds41::PrefillPairReason::NO_PEER_RESIDENT);
+    assert(e.pair_calls == 0 && e.solo_calls == 1);
+    assert(coord.paired_count() == 0 && coord.solo_count() == 1 && !coord.waiting());
+    g.result = Gate::Result::Done;
+
+    char first[512];
+    int lines = 0;
+    capture_pfpair(log, first, sizeof first, lines);
+    std::fclose(log);
+    assert(lines == 1);
+    char expect[192];
+    std::snprintf(expect, sizeof expect,
+                  "[pfpair] fwd=1 fallback reason=NO_PEER_RESIDENT lanes=0,-1 rows=%u,0 elapsed_us=",
+                  uint32_t(kChunk[0][0].size()));
+    assert(std::strstr(first, expect) == first);
 }
 
 static void test_flag_off() {
@@ -692,6 +827,20 @@ static void test_pair_eligibility() {
     y.lane = 0;
     auto bad = ds41::prefill_row_packed_eligible(x, y, 8192, 131072);
     assert(!bad.row_packed && std::strstr(bad.fallback, "invalid"));
+    // Closed-set [pfpair] reason code mapping for every engine blocker.
+    using R = ds41::PrefillPairReason;
+    assert(ds41::prefill_pair_reason_from_blocker(short_e.fallback) == R::COUNT_LE12);
+    assert(ds41::prefill_pair_reason_from_blocker(ckpt.fallback) == R::COUNT_GT4095);
+    assert(ds41::prefill_pair_reason_from_blocker(mixed.fallback) == R::CED_PHASE);
+    assert(ds41::prefill_pair_reason_from_blocker(rk.fallback) == R::MIXED_MISMATCH);
+    assert(ds41::prefill_pair_reason_from_blocker(scratch.fallback) == R::MIXED_MISMATCH);
+    assert(ds41::prefill_pair_reason_from_blocker(bad.fallback) == R::MIXED_MISMATCH);
+    assert(ds41::prefill_pair_reason_from_blocker("spare lane MTP state is not resident") == R::MTP_STATE);
+    assert(ds41::prefill_pair_reason_from_blocker("spare lane KV state is not resident") == R::SPARE_STATE);
+    assert(ds41::prefill_pair_reason_from_blocker("requests resolve to different effective CED modes") == R::CED_PHASE);
+    assert(std::strcmp(ds41::prefill_pair_reason_code(R::NO_PEER_RESIDENT), "NO_PEER_RESIDENT") == 0);
+    assert(std::strcmp(ds41::prefill_pair_reason_code(R::PEER_NOT_READY), "PEER_NOT_READY") == 0);
+    assert(std::strcmp(ds41::prefill_pair_reason_code(R::NONE), "NONE") == 0);
 }
 
 static void test_production_blockers() {
@@ -716,6 +865,9 @@ int main() {
     @autoreleasepool {
         test_pair(true);
         test_pair(false);
+        test_gate_coadmission(true);
+        test_gate_coadmission(false);
+        test_gate_single_solo();
         test_flag_off();
         test_pair_eligibility();
         test_descriptor_parity();

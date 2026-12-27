@@ -939,6 +939,8 @@ static std::string model_output_error_json(const GenStats& st) {
         return R"({"type":"server_error","code":"output_projection_failed","message":"The model output could not be computed."})";
     if(st.error_code=="encoder_checkpoint_failed")
         return R"({"type":"server_error","code":"encoder_checkpoint_failed","message":"The inference encoder checkpoint failed."})";
+    if(st.error_code=="lane_select_failed")
+        return R"({"type":"server_error","code":"lane_select_failed","message":"The second inference lane could not be selected."})";
     const char* message = st.error_code == "generation_loop" ? "The inference model produced a repetition loop." :
                           st.error_code == "invalid_utf8" ? "The inference model produced invalid text encoding." :
                           "The inference model produced an invalid tool call.";
@@ -1345,6 +1347,11 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
         eng.draft_top3=opts.top3 || opts.branch || opts.mix!=0 || opts.phrase || opts.policy;
     };
     configure();
+    if (eng.cfg.batch_prefill >= 2u && batch_lane &&
+        !eng.select_lane(batch_lane_id)) {
+        mark_generation_error(st, "lane_select_failed");
+        return st;
+    }
     eng.active_count=0;
     const uint64_t prefill_key = prefill_run_key(eng);
     if (eng.cfg.lane_mode()) eng.set_lane_disk_last(snapshot_lane(), 0);
@@ -1618,27 +1625,42 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
             // on the next request. Populate its last 128 keys too.
             bool seed_mtp = !encoder_only && use_mtp && eng.has_mtp &&
                 (seg_ced ? is_last_in_seg : (pos + chunk + 128u >= seg_end));
-            bool paired_prefill = false;
-            if (prefill && owner && eng.cfg.batch_prefill >= 2 && eng.cfg.lane_mode() &&
-                owner->ticket.lane >= 0 && !has_images && !encoder_only &&
-                next_start == 0 && next_chunk == 0 && chunk <= 4095u &&
-                pos + chunk <= eng.cfg.max_seq_len) {
+            if (eng.cfg.batch_prefill >= 2u) {
                 ds41::PrefillPairRequest preq;
-                preq.lane = owner->ticket.lane;
+                preq.lane = owner ? owner->ticket.lane : -1;
                 preq.tokens = prompt_ids.data() + pos;
                 preq.count = chunk;
                 preq.start_pos = pos;
                 preq.seed_mtp = seed_mtp;
                 preq.ced_mode = ced_mode;
                 preq.run_key = prefill_key;
-                const auto proute = prefill->begin(eng, *owner, preq);
-                if (proute.valid()) {
-                    paired_prefill = true;
-                    next_tok = proute.status == ds41::PrefillPairResult::Done ? proute.next_tok : -1;
+                const bool lane_ok = owner && owner->ticket.lane >= 0 &&
+                    owner->ticket.lane <= 1;
+                const bool candidate = prefill && owner && eng.cfg.lane_mode() && lane_ok &&
+                    !has_images && !encoder_only && next_start == 0 && next_chunk == 0 &&
+                    chunk <= 4095u && pos + chunk <= eng.cfg.max_seq_len &&
+                    !eng.spare.disabled;
+                ds41::PrefillPairReason blocked = ds41::PrefillPairReason::DISABLED;
+                if (!candidate) {
+                    if (encoder_only || next_start != 0 || next_chunk != 0)
+                        blocked = ds41::PrefillPairReason::CED_PHASE;
+                    else if (chunk > 4095u)
+                        blocked = ds41::PrefillPairReason::COUNT_GT4095;
+                    else if (pos + chunk > eng.cfg.max_seq_len || !lane_ok)
+                        blocked = ds41::PrefillPairReason::MIXED_MISMATCH;
+                    else
+                        blocked = ds41::PrefillPairReason::DISABLED;
                 }
-            }
-            if (!paired_prefill) {
-                if (prefill && eng.cfg.batch_prefill >= 2) configure();
+                auto solo_forward = [&]() -> int32_t {
+                    if (prefill) configure();
+                    return eng.forward(prompt_ids.data() + pos, chunk, pos, false, seed_mtp, nullptr, false,
+                                       ced_mode, has_images ? image_spans : nullptr, next_start,
+                                       next_chunk, 0, 1, encoder_checkpoint);
+                };
+                const auto decision = ds41::prefill_forward_decide(
+                    prefill, eng, owner, preq, candidate, blocked, solo_forward);
+                next_tok = decision.ok ? decision.next_tok : -1;
+            } else {
                 next_tok = eng.forward(prompt_ids.data() + pos, chunk, pos, false, seed_mtp, nullptr, false, ced_mode,
                                        has_images ? image_spans : nullptr, next_start, next_chunk, 0, 1,
                                        encoder_checkpoint);
@@ -1670,7 +1692,26 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
     if (pos < total_prompt) {
         if (stopped()) return st;
         bool seed_mtp = (use_mtp && eng.has_mtp);
-        next_tok = eng.forward(prompt_ids.data() + pos, total_prompt - pos, pos, false, seed_mtp, nullptr, false, 0, nullptr);
+        const uint32_t tail_count = total_prompt - pos;
+        ds41::PrefillPairRequest tail_req;
+        tail_req.lane = owner ? owner->ticket.lane : -1;
+        tail_req.tokens = prompt_ids.data() + pos;
+        tail_req.count = tail_count;
+        tail_req.start_pos = pos;
+        tail_req.seed_mtp = seed_mtp;
+        tail_req.ced_mode = 0;
+        tail_req.run_key = prefill_key;
+        const ds41::PrefillPairReason tail_blocked = tail_count <= 12u
+            ? ds41::PrefillPairReason::COUNT_LE12
+            : (tail_count > 4095u ? ds41::PrefillPairReason::COUNT_GT4095
+                                  : ds41::PrefillPairReason::DISABLED);
+        auto tail_forward = [&]() -> int32_t {
+            return eng.forward(prompt_ids.data() + pos, tail_count, pos, false, seed_mtp,
+                               nullptr, false, 0, nullptr);
+        };
+        const auto tail_decision = ds41::prefill_forward_decide(
+            prefill, eng, owner, tail_req, false, tail_blocked, tail_forward);
+        next_tok = tail_decision.ok ? tail_decision.next_tok : -1;
         if (next_tok < 0) {
             mark_generation_error(st,"encoder_checkpoint_failed");
             return st;
@@ -3493,7 +3534,8 @@ int main(int argc, char** argv) {
 
         ds41::RequestGate infer_gate(std::chrono::seconds(12), std::chrono::seconds(120),
                                      std::chrono::seconds(4), 15.0, 5.0,
-                                     cfg.lane_mode() ? 2u : 0u);
+                                     cfg.lane_mode() ? 2u : 0u,
+                                     cfg.batch_prefill >= 2u);
         DualPairCoordinator dual_coordinator;
         ds41::PrefillPairCoordinator prefill_coordinator;
 

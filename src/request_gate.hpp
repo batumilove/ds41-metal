@@ -50,6 +50,11 @@ public:
             return std::max(0., seconds(now-started)-paused_s);
         }
     };
+    // Why pair_offer_prefill() did or did not transfer ownership. Only the
+    // Offered result suspends the caller; the rest map to [pfpair] codes.
+    enum class PrefillOffer : uint8_t {
+        Offered, NoPeer, PeerNotReady, Mismatch, Disabled
+    };
     struct Status {
         unsigned active, paused, queued, urgent, admit, finishing;
         uint64_t finished, cancelled, refused, errors, handoffs;
@@ -83,6 +88,7 @@ private:
     Ticket* suspended = nullptr;
     Ticket* reserved = nullptr;
     unsigned lane_capacity = 0;
+    bool prefill_pair = false;
     Ticket* lane_owner[2] = {nullptr, nullptr};
     int idle_lane = 0;
     unsigned finishing = 0;
@@ -196,8 +202,10 @@ public:
                          Duration recovery = std::chrono::seconds(120),
                          Duration slice = std::chrono::seconds(4),
                          double high = 15, double low = 5,
-                         unsigned decode_lanes = 0)
+                         unsigned decode_lanes = 0,
+                         bool prefill_pair_lanes = false)
         : lane_capacity(std::min(decode_lanes, 2u)),
+          prefill_pair(prefill_pair_lanes),
           age(starvation_limit), recover(recovery), quantum(slice), high_s(high), low_s(low) {}
     bool acquire(Ticket& t, const std::function<bool()>& abort = {}) {
         std::unique_lock<std::mutex> lk(mu);
@@ -317,14 +325,32 @@ public:
     }
     // Transfer ownership between two resident lanes during prefill. Both
     // lanes must hold distinct resident slots and neither may be decoding.
-    bool pair_offer_prefill(Ticket& t) {
+    // With --batch-prefill 2 an active prefill lane whose proposal is pending
+    // may also co-admit the next eligible queued request as the second
+    // resident lane, so the coordinator can pack both chunks in one forward.
+    // Admission caps (lane_capacity 2, state limit, fleet refusal), the dual
+    // compatibility key and the decode lane rules are unchanged.
+    PrefillOffer pair_offer_prefill(Ticket& t) {
         std::unique_lock<std::mutex> lk(mu);
-        if (active != &t || !suspended || t.lane < 0 || t.lane > 1 ||
-            suspended->lane < 0 || suspended->lane > 1 ||
-            t.lane == suspended->lane || t.decoding || suspended->decoding ||
-            t.output_only || suspended->output_only) return false;
-        suspend(lk, t, Clock::now());
-        return true;
+        if (active != &t || t.output_only) return PrefillOffer::Disabled;
+        if (suspended) {
+            if (t.lane < 0 || t.lane > 1 || suspended->lane < 0 || suspended->lane > 1 ||
+                t.lane == suspended->lane || t.decoding || suspended->decoding ||
+                suspended->output_only) return PrefillOffer::PeerNotReady;
+            suspend(lk, t, Clock::now());
+            return PrefillOffer::Offered;
+        }
+        if (!prefill_pair || lane_capacity < 2 || t.lane < 0 || t.lane > 1 || t.decoding)
+            return PrefillOffer::Disabled;
+        auto now = Clock::now();
+        auto* p = next(now);
+        if (!p || p == &t || !p->guest_eligible) return PrefillOffer::NoPeer;
+        if (t.dual_eligible && p->dual_eligible && !compatible(t, *p))
+            return PrefillOffer::Mismatch;
+        if (p->lane < 0 && assign_lane_locked(*p) < 0) return PrefillOffer::NoPeer;
+        reserved = p;
+        suspend(lk, t, now);
+        return PrefillOffer::Offered;
     }
     // Install a fresh guest sequence once. For subsequent handoffs the
     // resuming thread swaps back its own state, including after cancellation.

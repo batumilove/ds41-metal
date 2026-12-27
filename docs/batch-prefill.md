@@ -18,9 +18,9 @@ Two resident lanes' chunks are packed as lane-contiguous row blocks: primary
 shared experts, routed MoE, LM-head matrix multiply and all row-local scratch
 are the existing `M`-row kernels, now launched once for `M = M0 + M1`.
 
-`PrefillRowDesc` (`src/prefill_pair.hpp:41`, mirrored at
+`PrefillRowDesc` (`src/prefill_pair.hpp:91`, mirrored at
 `shaders/ds41.metal:173`) is filled by the shared `PrefillPairPlan::fill()`
-(`src/prefill_pair.hpp:48`, called at `src/engine.mm:9084`) into three shared
+(`src/prefill_pair.hpp:102`, called at `src/engine.mm:9084`) into three shared
 device buffers (`b_pair_desc[0..2]`): full-chunk rows, CED tail rows, and
 compressor r=2 output rows. Fields: lane id (0 primary / 1 spare), absolute
 position, row-in-lane, active lane rows/start, unified-window base row and
@@ -73,7 +73,7 @@ fallback runs each lane's own `forward()` and keeps independent per-lane
 
 ## What still falls back
 
-`prefill_row_packed_eligible()` (`src/prefill_pair.hpp:143`) is called at
+`prefill_row_packed_eligible()` (`src/prefill_pair.hpp:192`) is called at
 `src/engine.mm:9041`; ineligible valid pairs run the exact serial solo
 fallback below with the reason in `PrefillPairOutcome::blocker` (counted as
 `prefill_pair_fallbacks`):
@@ -101,6 +101,108 @@ The fallback itself is unchanged and exact by construction: both lanes'
 exact solo `forward()` runs on their own lane state with serial `select_lane()`
 switching and origin-lane restore.
 
+## Gate co-admission (`--batch-prefill 2`)
+
+Previously the request gate only gave a queued request a resident lane when
+the active request yielded at a chunk/decode boundary, so the first prefill
+request ran its whole chunk solo before the second was resident; the
+coordinator never saw a pair. With `--batch-prefill 2` this is fixed in
+`src/request_gate.hpp`:
+
+- `RequestGate` takes `prefill_pair_lanes` (`src/request_gate.hpp:206`, stored
+  at `:208`); the server passes `cfg.batch_prefill >= 2u` when constructing
+  `infer_gate` (`src/server.mm:3535-3538`). With the flag off the constructor
+  argument is false and every gate rule is identical to the base branch.
+- `RequestGate::pair_offer_prefill()` (`src/request_gate.hpp:333`) keeps its
+  existing branch for an already-suspended resident peer (distinct lanes,
+  neither decoding). When no peer is suspended, `prefill_pair_lanes` is on,
+  `lane_capacity == 2`, and the active ticket is in prefill, it co-admits the
+  next eligible queued request (`next(now)` and `guest_eligible`, the same
+  offer eligibility rule): it checks the dual compatibility key when both
+  tickets are dual-eligible (`PrefillOffer::Mismatch` otherwise,
+  `src/request_gate.hpp:349`), assigns that ticket a resident `Ticket.lane`
+  via `assign_lane_locked()` (`:350`), reserves it (`:351`) and suspends the
+  active ticket (`:352`). The queued request then wakes in `acquire()` with
+  its `Ticket.lane` already set; both lanes are resident before either
+  prefill forward starts. Admission caps (two lanes, state admission limit,
+  fleet refusal), the decode lane rules in `offer()`/`pair_offer()`/
+  `join_decode()`, and the dual `compatible()` key for decode pairing are
+  unchanged. If no eligible queued peer exists the call returns
+  `NoPeer` and the active request runs the exact solo forward.
+- Because co-admission switches lanes without a `yield_if_due()` exchange,
+  `run_generate()` selects the ticket's lane once at entry when
+  `cfg.batch_prefill >= 2u` (`src/server.mm:1350-1354`). The guest's
+  `forward_prefill_pair()` executes with the guest's lane current; the
+  proposer's `handoff()` selects its own lane when it resumes, exactly as at
+  ordinary chunk-boundary handoffs. A failed lane selection reports
+  `lane_select_failed` (`src/server.mm:942`) instead of corrupting state.
+
+All three outcomes remain exact: packed forward, engine serial fallback for
+ineligible pairs, and solo forward for a single request (or an incompatible
+peer). `PrefillPairCoordinator::begin()` (`src/prefill_pair.hpp:290`) returns
+the closed-set reason code with every outcome and marks only the thread that
+actually ran `forward_prefill_pair()` with `forwarded=true`; the resumed
+proposer consumes the stored result without logging a duplicate line.
+
+## `[pfpair]` observability
+
+Every prefill-forward decision with `--batch-prefill 2` goes through one
+function, `prefill_forward_decide()` (`src/prefill_pair.hpp:404`, called for
+each chunk at `src/server.mm:1660` and for the remaining single-token tail at
+`src/server.mm:1712`). It logs exactly one line per decision (never per
+token):
+
+```
+[pfpair] fwd=<n> packed|fallback reason=<code> lanes=<a,b> rows=<r1,r2> elapsed_us=<us>
+```
+
+- `fwd=<n>` is a monotonic decision sequence number (`PrefillPairCoordinator::
+  next_forward_index()`, `src/prefill_pair.hpp:285`; the coordinator is shared
+  by the whole server). `n` increases by one per logged decision.
+- `packed` means `forward_prefill_pair()` executed both lanes' rows in one
+  row-packed forward; its reason is always `NONE`. `fallback` means either
+  the engine's exact serial pair fallback ran (`lanes`/`rows` show both
+  lanes) or a solo forward ran (`b = -1`, `r2 = 0`).
+- `lanes=<a,b>` and `rows=<r1,r2>` identify the lane ids and chunk row counts.
+  For a pair they are ordered by ascending lane id (`0,1`), so `r1` is lane
+  0's rows and `r2` is lane 1's rows; for a solo forward `lanes=a,-1
+  rows=r1,0`.
+- `elapsed_us` is the wall time of the forward decision: the paired
+  row-packed forward (or both serial fallback forwards) as measured around
+  `forward_prefill_pair()`, or the solo `eng.forward()` call. It excludes the
+  pre-forward tokenization/prefix restore.
+- The format is emitted by `prefill_pair_log()` (`src/prefill_pair.hpp:381`)
+  to stdout with a flush; flag-off runs emit no `[pfpair]` lines.
+
+Closed enum `PrefillPairReason` (`src/prefill_pair.hpp:27`), code strings in
+`prefill_pair_reason_code()` (`:40`) and engine-blocker mapping in
+`prefill_pair_reason_from_blocker()` (`:56`):
+
+| Code | Meaning |
+| --- | --- |
+| `NONE` | packed forward ran (never paired with `fallback`) |
+| `NO_PEER_RESIDENT` | no resident peer lane and no eligible queued request to co-admit; solo forward |
+| `PEER_NOT_READY` | a resident peer exists but is decoding, has an already-executed proposal, or the handoff was not consumed; solo forward |
+| `COUNT_LE12` | pair declined because a chunk is `<= 12` tokens (small-batch kernels), or the trailing single-token prefill tail |
+| `COUNT_GT4095` | pair declined because a chunk is `> 4095` tokens (layer-8 encoder checkpoint threshold) |
+| `MIXED_MISMATCH` | different `run_key`/engine options, invalid pair metadata, combined/bounds overflow, or dual-key mismatch in the gate |
+| `MTP_STATE` | spare lane MTP state is not resident (`spare.mtp`, `spare.hidden`, `spare.mtp_x`) |
+| `CED_PHASE` | different `ced_mode` or effective CED mode, encoder-only staging, or non-zero `next_start`/`next_chunk` prefetch chunk |
+| `DISABLED` | pairing disabled for this decision (flag off, no owner/lane, images, spare lane disabled, or an unmapped engine blocker) |
+| `SPARE_STATE` | spare lane KV state is not resident (`spare.kv` empty or size mismatch) |
+
+Reading an A/B log: expect one `packed reason=NONE lanes=0,1 rows=<r0>,<r1>`
+line per co-scheduled chunk pair, with both rows matching the two requests'
+new-token chunks, and a separate `fallback reason=COUNT_LE12 lanes=a,-1
+rows=1,0` line for each trailing single-token forward if prefix-cache
+splitting took that path. `NO_PEER_RESIDENT` on both requests of an
+overlapping pair means the second request was not queued when the first
+reached its decision; `PEER_NOT_READY` means the peer was resident but had
+already left prefill; `MIXED_MISMATCH` means options/CED keys differed. The
+server `/v1/capacity` `prefill_paired_calls` increments once per packed or
+serial-fallback pair decision, `prefill_pair_fallbacks` counts engine serial
+fallbacks inside those calls, and `prefill_pair_solo` counts solo decisions.
+
 ## Parity gate (synthetic, no model, no GPU kernels)
 
 `make test-prefill-pair` builds `tests/prefill_pair.mm`. Existing tests keep
@@ -120,11 +222,27 @@ solo reference) and flag-off `NotPaired`. New tests:
   top-k selection beyond 512 with different lane `comp_len`). All compare
   **exactly** (integer arithmetic, zero tolerance) for per-lane hidden/KV/
   comp/idx/ring/Engram/MTP/live and next tokens.
-- `test_pair_eligibility`: asserts row-packed for a normal pair and fallback
+- `test_pair_eligibility`: asserts row-packed for a normal pair, fallback
   reasons for `count <= 12`, `count > 4095` checkpoint threshold, mixed CED,
-  option hash, combined scratch bound, and invalid pair metadata.
+  option hash, combined scratch bound, and invalid pair metadata, plus the
+  closed-set `[pfpair]` reason-code mapping.
+- `test_gate_coadmission` (row-packed and serial-fallback): two prefill
+  requests arrive together (`prefill_pair_lanes=true`, long quantum); the
+  second is queued before the first calls its decision. Asserts both tickets
+  hold resident lanes 0 and 1, the synthetic pair call sees lanes 0,1 before
+  either forward starts, outputs/KV equal the serial reference, and exactly
+  one `[pfpair] fwd=1 packed reason=NONE lanes=0,1 rows=5,3 elapsed_us=...`
+  line (or `fallback reason=DISABLED` for the synthetic blocker) is captured.
+- `test_gate_single_solo`: one prefill request with no peer stays solo:
+  `pair_calls == 0`, `prefill_pair_solo` increments, and the captured line is
+  `[pfpair] fwd=1 fallback reason=NO_PEER_RESIDENT lanes=0,-1 rows=5,0
+  elapsed_us=...`.
 - `test_production_blockers`: checks `prefill_pair_blockers().supported` and
   invalid-pair rejection.
+
+The gate flag-off path is unchanged: `prefill_pair_lanes` defaults to false
+and the server passes false when `cfg.batch_prefill < 2u`, so the gate,
+server and coordinator still take the base-branch serial/decode-lane paths.
 
 Offline suite run after the change:
 `make` (zero warnings), `make test-queue`, `make test-dual-scheduler`,
@@ -153,23 +271,27 @@ confirmed by the model-backed verifiers before enabling in production.
    and all assertions enabled. If any model-backed verifier differs between
    `--batch-prefill` off/on for the same prompts, stop: do not measure or
    enable row-packed.
-2. Replay with two concurrent 300-token follow-ups: isolated candidate,
-   `--batch-decode 2`, text-only fresh 300-token follow-ups (no cached
-   prefix), two resident lanes started together, identical prompt bytes/seed
-   for both lanes. Run B=1 serialized prefills (control) and B=2
+2. Replay with two concurrent follow-ups: isolated candidate,
+   `--batch-decode 2` (plus `--batch-prefill 2` for B=2), text-only
+   330-token fresh follow-ups (no cached prefix) and, separately, the
+   window-5 shape of two ~1,680-token follow-ups on ~55K-token cached
+   prefixes; two resident lanes started together, identical prompt
+   bytes/seed for both lanes. Run B=1 serialized prefills (control) and B=2
    `--batch-prefill 2`, 8-12 trials each, alternating order.
 3. Record from the server logs/status: per-request `prefill` wall from
-   `[req]` lines and `/v1/capacity` `prefill_paired_calls` /
-   `prefill_pair_fallbacks` / `prefill_pair_solo`; require paired_calls
+   `[req]` lines, the `[pfpair]` lines (require `packed reason=NONE
+   lanes=0,1` with both rows matching for each concurrent pair; a
+   `fallback` line carries the closed reason code), and `/v1/capacity`
+   `prefill_paired_calls` / `prefill_pair_fallbacks` /
+   `prefill_pair_declined` / `prefill_pair_solo`; require paired_calls
    increments for every paired chunk and `prefill_pair_fallbacks == 0` on
    the B=2 run (otherwise the measurement is still the serial path).
    Optionally add `[layer]` timing totals from the diagnostic build.
-4. Expected from `docs/window-2-results.md` / `docs/window-4-results.md`
-   (ops main): ~304 new tokens solo forward ~604 ms, split ~301 ms in
-   L0-19 (111 ms fixed + 0.76 ms/token) and 197-209 ms in L20-39 (flat in
-   M). Two solos ~1.21 s. Row-packed ~606 rows should pay L0-19 once
-   (~111 + 0.76*606 ~= 572 ms) and L20-39 once (~200 ms), ~0.77 s, so the
-   second lane's ~0.32 s fixed cost disappears (~35% lower pair prefill
-   wall). **Stop if the second lane's fixed-cost saving does not appear**:
+4. A/B expectation with gate co-admission (window-5 rerun): two concurrent
+   ~330-token follow-ups: per-pair wall from ~1.16 s to ~0.83 s; two
+   ~1,680-token follow-ups on cached prefixes: per-pair wall from ~3.46 s
+   to ~2.9 s. The paired forward pays the fixed L0-19/L20-39 cost once for
+   both lanes instead of once per lane, so the second lane's fixed cost
+   disappears. **Stop if the second lane's fixed-cost saving does not appear**:
    report the measured solo vs batched prefill wall, paired/fallback
    counters and logs; do not enable the flag or claim the speedup.

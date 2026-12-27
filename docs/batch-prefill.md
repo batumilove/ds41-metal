@@ -1,147 +1,175 @@
 # M1 prefill pairing (`--batch-prefill 2`)
 
-Status on `feat/batch2-prefill`: the flag, resident-lane prefill coordinator,
-engine preflight and a synthetic parity gate are implemented. **Full
-row-packed prefill is not enabled**: the attention, indexer and KV-write
-kernels still assume one sequence per forward, so
-`DS41Engine::forward_prefill_pair()` reports the blockers and executes each
-lane's exact solo forward on its own lane state. With the flag off (default)
-the code path is identical to `feat/batch2-decode`.
+Status on `feat/batch2-prefill`: eligible text pairs now run **both lanes'
+rows in one row-packed forward** through `DS41Engine::forward_prefill_pair()`
+(per-row lane descriptors for attention, indexer, compressor, KV writes and
+Engram input; per-lane MTP seeding, CED tail compaction and LM-head gather).
+The exact serial solo-forward path remains the fallback for every shape the
+row-packed kernels do not cover. With the flag off (default) the path is
+identical to `feat/batch2-decode`.
 
-## Architecture
+## What is now truly batched (one forward, one weight pass)
 
-Per row (shared in one forward once kernels are row-lane aware):
+Two resident lanes' chunks are packed as lane-contiguous row blocks: primary
+(current lane buffers: `kv_caches`, `live_tokens`, `engram.seq_cache`,
+`b_main_hidden`/`b_mtp_main_x`) rows `[0, M0)`, then spare lane buffers
+(`spare.kv`, `spare.live`, `spare.seq`, `spare.hidden`/`spare.mtp_x`) rows
+`[M0, M0+M1)`. Embeddings, HC norms/mixes/residuals, dense projections,
+shared experts, routed MoE, LM-head matrix multiply and all row-local scratch
+are the existing `M`-row kernels, now launched once for `M = M0 + M1`.
 
-- embeddings, HC norms/mixes/residuals, dense projections (`wq_a`, `wq_b`,
-  `wo_a`, `wo_b`, `wkv`), shared experts and routed MoE (`moe_*` kernels);
-- row-local scratch (`b_h`, `b_pre`, `b_x`, `b_qr`, `b_kv`, `b_q`, `b_attn_o`,
-  `b_sub_out`, MoE workspaces), which are already indexed by `M` rows;
-- Engram input rows, once the feeder fills each lane's row slice
-  (`b_eng_in[*]` rows `[base, base+count)`).
+`PrefillRowDesc` (`src/prefill_pair.hpp:41`, mirrored at
+`shaders/ds41.metal:173`) is filled by the shared `PrefillPairPlan::fill()`
+(`src/prefill_pair.hpp:48`, called at `src/engine.mm:9084`) into three shared
+device buffers (`b_pair_desc[0..2]`): full-chunk rows, CED tail rows, and
+compressor r=2 output rows. Fields: lane id (0 primary / 1 spare), absolute
+position, row-in-lane, active lane rows/start, unified-window base row and
+window start position, normalized-K output row, and ring-write gate. Kernels
+receive it as a device buffer indexed by row; when `use_rows == 0` they take
+the unchanged scalar path.
 
-Per lane (kept separate; never merged across lanes):
+Kernel changes (`shaders/ds41.metal`, host dispatch in `src/engine.mm`):
 
-- KV cache identity and window ring (`win_kv`, `comp_kv`, `comp_kv_st`,
-  `comp_sc_st`, `idx_k`), positions (`start_pos + row`), compressed-row
-  starts/parity and `pos & 255` window slots;
-- attention and indexer inputs/outputs (`b_idx_q`, `b_idx_scores`,
-  `b_idx_topk`, `b_win_concat`, `b_kv_norm`, `b_latent`), plus each lane's
-  `topk_len`, `ready318` and index selection;
-- MTP seeding (`mtp_main_proj`, `mtp_kv_caches[0..2].win_kv`), `live_tokens`,
-  Engram `seq_cache`, and the layer-8 encoder checkpoint (deferred while
-  batched; paired chunks are restricted to `count <= 4095`, below the
-  checkpoint threshold, so `encoder_checkpoint` would not fire in a solo
-  forward either);
-- per-request engine options (hashed into `PrefillPairRequest::run_key`);
-  requests with different option hashes are not paired.
+| Component | Kernel (shader line) | Row-mapped behavior | Host site |
+| --- | --- | --- | --- |
+| KV write + RoPE | `kv_norm_rope_win_write` 4654 | per-row position, window buffer output row, ring-write gate, lane ring buffer (`win_kv1`) | forward write_window 6667/6682 (pair), 6682-6693 (scalar) |
+| Compressor r=2 | `compressor_r2_pool` 851 | per-output-row lane, lane start, local out index, lane row base, lane state buffers; latent rows packed lane 0 then 1 | 6697-6708 |
+| Compressor tail | `compressor_r2_save_tail` 918 | two tiny per-lane dispatches (same command buffer); not row-mapped | 6710-6718 |
+| Indexer scores | `indexer_scores_mma` 4941 | per-row lane K buffer (`K1`), row `comp_len`, causal `pos`, row score stride | 6974-6982 |
+| Indexer select | `exact_index_select` 10358 | per-row `pos`/ratio, `comp_len`, `topk`, score/topk strides | 6988-6993 |
+| Attention (M>12, compressed) | `csa2_qk_64x64_mpp_v13` 9189, `csa2_softmax_64_v13` 9295, `csa2_pv_64x64_mpp_v13` 9344 | per-row `pos`, window start/base, row `topk`, lane `comp_kv` (`comp_kv1`), inverse-RoPE `pos` | 7111-7145 |
+| Attention (32x64 MMA fallback) | `csa2_qk_32x64_mma` 5323, `csa2_softmax_32` 5450, `csa2_pv_32x64_mma` 5499 | same row fields | 7150-7183 |
+| Attention (ratio-0 SWA layers, topk=0) | `csa2_sparse_attn_decode_v4` 4712 | per-row `pos`, window start/base; lane comp buffer if topk>0 | 7082-7102 |
+| Engram input | CPU row pack `engram_fetch_pair_signal` 5090 | updates each lane's `seq_cache` (`engram.seq_cache` / `spare.seq`), fetches lane 0 into rows starting 0 and lane 1 at `M0*6144` in `b_eng_in[0/1]`; the existing Engram GEMM/gate reads `M` packed rows | forward 6037-6054 |
+| MTP seeding | `collect_hc_mean` per lane, packed `mtp_main_proj`, per-lane `kv_norm_rope_win_write` | layer 37-39 hidden rows collected into each lane's `b_main_hidden`/`spare.hidden`; seeded lanes' rows packed through `b_sub_out` for one shared `mtp_main_proj`; each seeded lane writes its own `mtp_kv_caches`/`spare.mtp` ring at its own active start | 6486-6500, 7284-7365 |
+| CED | `prep_pair_ced` 6285-6378 | at layer 20 ratio 1: full chunk rows compressed for both lanes into each lane's `idx_k`/`comp_kv`; each lane's `min(128, M_l)` tail compacted into packed tail rows (`copy_bf16_slice`/`copy_f32_slice`); tail descriptors used for layers 20-39 | 6380-6390 |
+| LM head | one `bf16_head_m2`/`head12_m2` + `logits_argmax` | each lane's last active row copied to `b_sub_out` rows 0/1; one head pass over `M=2` writes `b_argmax[0..1]` | 7379-7405 |
 
-Scheduling (`src/prefill_pair.hpp`, `RequestGate::pair_offer_prefill`,
-`run_generate` in `src/server.mm`):
+`b_win_concat` is sized `max_chunk + 256` rows (`src/engine.mm:3452`) so both
+lanes' `<=128`-row old-ring prefix copies plus both active chunks fit in one
+unified window buffer; prefix copies use the existing `copy_ring_to_linear`
+per lane into `b_win_concat` at the descriptor base, and attention reads one
+buffer with per-row `win_buf_base`/`win_start_pos`.
 
-1. A resident lane reaching a text prefill chunk (`next_start == 0`,
-   `next_chunk == 0`, no images, count <= 4095, `--batch-prefill 2`) builds
-   a `PrefillPairRequest` and calls `PrefillPairCoordinator::begin`.
-2. With no peer proposal, it publishes its chunk and offers the gate to the
-   other resident lane (`pair_offer_prefill` requires distinct lanes 0/1,
-   both in prefill and not decoding). The peer's `begin` consumes both
-   requests in `DS41Engine::forward_prefill_pair(first, second)`, stores the
-   parked lane's result, and continues with its own result. When the parked
-   lane resumes, it reads the stored result. If no peer reached prefill, the
-   proposal is dropped and the lane runs its solo forward.
-3. Failures are per lane (`PrefillPairResult::Failed`); only that request
-   gets an error, the peer keeps its own result.
+Small elementwise/compressor-write helpers remain two per-lane dispatches
+inside the same command buffer, not fallbacks: `rope_apply` on Q/idx-Q/comp
+latent/idx-K (positions differ per lane), compressed `idx_k` RMSNorm and
+`window_kv_write` into `comp_kv` (buffer offsets differ), compressor
+`save_tail`, CED tail copies, and MTP KV writes. They carry no shared weight
+traffic; the weight-bearing GEMMs/MoE/attention/indexer and the Engram input
+GEMM are single dispatches over both lanes.
 
-## Parity gate (synthetic, no model)
+Layer-8 encoder checkpoint: deferred for the batched forward. Paired chunks
+are restricted to `count <= 4095` (each below the solo `M >= 4096`
+checkpoint threshold), the batched call passes an empty `encoder_checkpoint`
+callback, and both lanes are served together so there is no other lane to
+yield to at layer 8. With `--batch-prefill` off or in the fallback, the solo
+callback path is unchanged.
 
-`make test-prefill-pair` builds `tests/prefill_pair.mm`:
+Per-lane `cb.status`: the row-packed path uses one command buffer; its
+status/error gates both lanes together (`out.ok[0] == out.ok[1]`). The serial
+fallback runs each lane's own `forward()` and keeps independent per-lane
+`ok`/`next_tok` results.
 
-- `SyntheticPrefill` keeps deterministic per-lane row accumulators and KV
-  maps. Its row-packed mode interleaves both chunks' rows through one plan
-  with a per-row lane id and positions; its fallback mode runs each lane's
-  solo rows. Two synthetic token sequences of different lengths and start
-  positions run through the real `RequestGate` + `PrefillPairCoordinator`
-  two-thread handoff. Serial solo execution of the same chunks is the
-  reference. Per-lane KV maps and output IDs match **exactly** (integer
-  arithmetic, no tolerance). The test also checks flag-off returns
-  `NotPaired` without touching the engine and that the production engine
-  reports its blockers and declines invalid pairs.
-- The production fallback is exact by construction: it calls the same
-  `DS41Engine::forward()` with the same arguments on the same lane state
-  (selecting lane 0/1 and restoring the executor lane), with no prefetch
-  arguments and no checkpoint callback (both absent in the paired
-  conditions). A model-backed parity run was not performed: this work was
-  not allowed to load weights, touch the GPU or start a server.
+## What still falls back
 
-Offline checks run after the change: `make test-queue`,
-`test-dual-scheduler`, `test-sequences`, `test-dual-generation`,
-`test-metal`, `test-prefill-pair`, `python3 -B tests/test_verifiers.py`,
-`python3 -B -m unittest discover -s tests/two_stream -p test_http_pair.py`.
+`prefill_row_packed_eligible()` (`src/prefill_pair.hpp:143`) is called at
+`src/engine.mm:9041`; ineligible valid pairs run the exact serial solo
+fallback below with the reason in `PrefillPairOutcome::blocker` (counted as
+`prefill_pair_fallbacks`):
 
-## What blocks full batching
+- either chunk `count <= 12`: the single-lane small-batch kernels (`hit234`,
+  `direct_ring`, fused `wq_b_rope`, tile/sparse attention) are not row-lane
+  mapped;
+- either chunk `count > 4095`: reaches the layer-8 encoder checkpoint
+  threshold (checkpoint/yield semantics stay on solo);
+- different `ced_mode` or different effective CED mode (auto mode resolves by
+  `start_pos == 0 && count > 128`), or different `run_key` (engine options);
+- combined rows `M0 + M1 > max_chunk` (scratch capacity);
+- missing spare-lane KV/MTP state (`spare.kv`, `spare.mtp`, `spare.hidden`,
+  `spare.mtp_x`);
+- images (pair requests carry no `image_spans`; server already excludes
+  `has_images`), encoder-only staging chunks, and non-zero `next_start`/
+  `next_chunk` prefetch chunks (server pairing conditions);
+- `batch_prefill < 2` (coordinator returns `NotPaired` before the engine).
 
-Every kernel below reads or writes sequence state through one pointer or one
-position base, so rows from two lanes cannot be mixed without a rewrite:
+Invalid pair metadata (non-0/1 or equal lanes, null tokens, zero count,
+chunk/sequence bounds, mismatched `run_key`) returns `ok=false` with
+`blocker = "invalid prefill pair request"` before execution.
 
-| Component | Kernel(s) in `shaders/ds41.metal` | Assumption |
-| --- | --- | --- |
-| Indexer scores | `indexer_scores` 898, `indexer_scores_mma` 4884, `indexer_scores_mpp_v15` 9507 | one `idx_k` pointer, scalar `start_pos`, `comp_len` |
-| Indexer select | `indexer_select_topk` 930, `indexer_select_topk_fast` 6089, `exact_index_select` 10224, `idx93_1024_11_1_1_0` 14261 | row position/compressed length from scalar params |
-| Attention (prefill) | `csa2_qk_64x64_mpp_v13` 9084, `csa2_softmax_64_v13` 9179, `csa2_pv_64x64_mpp_v13` 9221; `csa2_qk_32x64_mma` 5248, `csa2_softmax_32` 5363, `csa2_pv_32x64_mma` 5405 | one `win_kv`, one `comp_kv`, one `start_pos`/`win_base` |
-| Attention (small/decode/tree) | `csa2_sparse_attn` 746, `csa2_sparse_attn_decode_v4` 4666, `q163_3` 15683, `kv163_3` 15718, `q94_*` 14402, `v94_*` 14464, `q101_*` 14755, `v101_*` 14818/14880, `qa_2_1` 10727, `va_4_2` 10735, `tile_softmax` 10645, `pack318_8_1` 16949, `read318_8_1` 16814 | `pos & 255` ring slot, one KV base, one window base |
-| KV writes | `window_kv_write` 730, `kv_norm_rope_win_write` 4620, `rope_apply` 706, `copy_ring_to_linear` 5955 | destination KV buffer and position base are scalars |
-| Compressed KV | `compressor_r2_pool` 834, `compressor_r2_save_tail` 884, `compressor_r2_pool_alt_v15` 9866 | pairs are formed from one `start_pos` parity/stream |
-| MTP seed | `kv_norm_rope_win_write` 4620 at `src/engine.mm:6920` | one `mtp_kv_caches[s]` set |
-| Engram feeder | `engram_fetch_signal`/`update_tokens` (`src/engine.mm:6010-6100`) | one `seq_cache`, one feed per forward |
+The fallback itself is unchanged and exact by construction: both lanes'
+exact solo `forward()` runs on their own lane state with serial `select_lane()`
+switching and origin-lane restore.
 
-Dispatch sites in `DS41Engine::forward` (`src/engine.mm:5975-7090`):
-layer-8 checkpoint 6173-6190, CED encoder tail 6210-6295, KV/compressor
-writes 6410-6500, indexer scores/selection 6620-6650, attention 6650-6810,
-MTP seeding 6906-6935. `paired()`'s per-lane loop (`src/engine.mm:8825-9000`)
-is the decode-specific precedent; it still issues two scalar-parameter
-dispatches per lane rather than one row-packed dispatch.
+## Parity gate (synthetic, no model, no GPU kernels)
 
-Exact kernel change list for the row-packed path:
+`make test-prefill-pair` builds `tests/prefill_pair.mm`. Existing tests keep
+covering the coordinator handoff (row-packed synthetic vs serial fallback vs
+solo reference) and flag-off `NotPaired`. New tests:
 
-1. Extend `AttnParams`, `IndexerParams`, `KvFusedParams`, `CompR2Params` and
-   `Csa2MmaParams` with a per-row `uint8_t lane[row]` (or `int32_t`), two (or
-   up to `B`) position bases, and per-lane buffer bases/pointers for
-   `win_kv`, `comp_kv`, `comp_kv_st`, `comp_sc_st`, `idx_k`.
-2. In `window_kv_write`, `kv_norm_rope_win_write`, `rope_apply` and
-   `compressor_r2_pool*`/`save_tail`: select destination KV and position from
-   `lane[row]`, use lane's parity/compressed-row start, and compute each
-   lane's row slice independently (rows of a lane remain contiguous).
-3. In `indexer_scores*`/`select*`/`exact_index_select`/`idx93`: index
-   `idx_k` through `lane[row]`, use lane `comp_len`, `topk_len`, `start_pos`.
-4. In all attention kernels: select `win_kv`/`comp_kv` base and `start_pos`
-   (and `win_base`, `win_base_pos`, `alt` buffers) per row, replace scalar
-   `pos` with `start_pos[lane] + row_in_lane` when computing `pos & 255`.
-5. Add a per-lane row map / lane selection to the MTP seed loop and the
-   Engram feeder; wait on both lanes' Engram events; invoke or defer the
-   layer-8 checkpoint once per lane.
-6. In `forward`, keep row-generic projections/MoE on total `M`, split the
-   per-lane blocks above by lane row range, and run the LM head/argmax once
-   per lane's last row (return two `next_tok` values).
-7. Re-run the synthetic row-packed parity test and a model-backed four-layer
-   serial-vs-batched check before enabling `row_packed=true`.
+- `test_descriptor_parity`: builds `PrefillPairPlan` descriptors (the same
+  code/format the engine uploads to the GPU) and runs a deterministic
+  wrapping-integer CPU model of the row descriptors through one batched plan
+  versus two independent solo prefills, with per-lane hidden states, KV/window
+  rings per pseudo-layer, compressor `comp_kv`/`idx_k` contexts, Engram rows,
+  live tokens, MTP rings and r2 tail state. Cases: `ced0_diff_len_start`
+  (rows 30+45, starts 140+260, per-lane seed true/false);
+  `ced2_diff_tail` (50+300, starts 140+260, tail 50/128, both seeded);
+  `ced2_both_long` (170+200, starts 33+7, false/true);
+  `ced1_encoder_only` (40+150); `ced0_topk_over_512` (600+530, exercises
+  top-k selection beyond 512 with different lane `comp_len`). All compare
+  **exactly** (integer arithmetic, zero tolerance) for per-lane hidden/KV/
+  comp/idx/ring/Engram/MTP/live and next tokens.
+- `test_pair_eligibility`: asserts row-packed for a normal pair and fallback
+  reasons for `count <= 12`, `count > 4095` checkpoint threshold, mixed CED,
+  option hash, combined scratch bound, and invalid pair metadata.
+- `test_production_blockers`: checks `prefill_pair_blockers().supported` and
+  invalid-pair rejection.
 
-## Window measurement (two concurrent 300-token follow-ups)
+Offline suite run after the change:
+`make` (zero warnings), `make test-queue`, `make test-dual-scheduler`,
+`make test-sequences`, `make test-dual-generation`, `make test-metal`
+(398 pipelines), `make test-prefill-pair`,
+`python3 -B tests/test_verifiers.py`, and
+`python3 -B -m unittest discover -s tests/two_stream -p test_http_pair.py`
+all pass. The two-stream generator strips the pair-only forward extension
+before auditing/building the bounded paired-decode verifier; production
+`paired()` stays byte-identical to the generated `--drafts` body.
 
-Not measured in this task: the sub-agent constraints forbid loading weights,
-running a `ds41-server` binary, and any GPU work. The protocol for a future
-exclusive window on mac-horse:
+Not performed in this task: loading weights, executing the modified Metal
+kernels, or starting a server (the sub-agent constraints forbid GPU work,
+`~/.omlx-deepseek` access, and binding 8005). The synthetic gate proves the
+descriptor plan/semantics and per-lane placement; real kernel parity must be
+confirmed by the model-backed verifiers before enabling in production.
 
-- same isolated candidate, `--batch-decode 2`, text-only fresh 300-token
-  follow-ups (no cached prefix), two resident lanes started together;
-- run B=1 (solo serialized prefills) and B=2 (`--batch-prefill 2`), 8-12
-  trials each, record `forward` wall from `[req]`/server logs and `[layer]`
-  totals; keep seed/prompt bytes identical.
+## Window measurement protocol (not yet run)
 
-Predicted from `docs/window-2-results.md` (ops main): at ~304 new tokens a
-solo forward is 604.1 ms, split about 301 ms in layers 0-19 (111 ms fixed +
-0.76 ms/token) and 197-209 ms in layers 20-39 (expert-weight traffic, flat
-in M). Two solo forwards = ~1.21 s. A row-packed pair of ~600 rows should
-pay layers 0-19 once (~111 + 0.76 * 600 ~= 567 ms) and layers 20-39 once
-(~200 ms), ~0.77 s, saving ~0.44 s (the second lane's fixed cost, ~35%).
-With the current serial fallback, B=2 is expected to measure the same as
-B=1 (two solo forwards inside the coordinator); that measurement is the
-honest gate until the kernel rewrite above lands.
+1. Model-backed verifiers first, in an exclusive window on mac-horse (never
+   against the live 8005 service): build the candidate into an isolated
+   directory and run the 40-layer prefill/slice/dual/duplex/partition
+   verifiers from `tests/VERIFIERS.md` (`make prefill-verifier
+   slice-verifier dual-verifier duplex-verifier partition-verifier`, then
+   the driver commands with `WEIGHTS`); require exact outputs/KV agreement
+   and all assertions enabled. If any model-backed verifier differs between
+   `--batch-prefill` off/on for the same prompts, stop: do not measure or
+   enable row-packed.
+2. Replay with two concurrent 300-token follow-ups: isolated candidate,
+   `--batch-decode 2`, text-only fresh 300-token follow-ups (no cached
+   prefix), two resident lanes started together, identical prompt bytes/seed
+   for both lanes. Run B=1 serialized prefills (control) and B=2
+   `--batch-prefill 2`, 8-12 trials each, alternating order.
+3. Record from the server logs/status: per-request `prefill` wall from
+   `[req]` lines and `/v1/capacity` `prefill_paired_calls` /
+   `prefill_pair_fallbacks` / `prefill_pair_solo`; require paired_calls
+   increments for every paired chunk and `prefill_pair_fallbacks == 0` on
+   the B=2 run (otherwise the measurement is still the serial path).
+   Optionally add `[layer]` timing totals from the diagnostic build.
+4. Expected from `docs/window-2-results.md` / `docs/window-4-results.md`
+   (ops main): ~304 new tokens solo forward ~604 ms, split ~301 ms in
+   L0-19 (111 ms fixed + 0.76 ms/token) and 197-209 ms in L20-39 (flat in
+   M). Two solos ~1.21 s. Row-packed ~606 rows should pay L0-19 once
+   (~111 + 0.76*606 ~= 572 ms) and L20-39 once (~200 ms), ~0.77 s, so the
+   second lane's ~0.32 s fixed cost disappears (~35% lower pair prefill
+   wall). **Stop if the second lane's fixed-cost saving does not appear**:
+   report the measured solo vs batched prefill wall, paired/fallback
+   counters and logs; do not enable the flag or claim the speedup.

@@ -364,27 +364,30 @@ struct MoeGateParams { uint32_t M, E, K, topk; float route_scale; uint32_t wide_
 struct MoeParams { uint32_t M, N, K, topk, num_pairs; float swiglu_limit; };
 struct MoeHcFusedParams { uint32_t M, D, topk; float eps; };
 struct GatherParams     { uint32_t V_short, K; };
-struct Csa2MmaParams { uint32_t M, H, D, win_size, comp_len, topk_comp, start_pos, is_prefill, h_offset, stride_k, win_base_pos; float scale; };
+static_assert(sizeof(PrefillRowDesc) == 9 * 4, "PrefillRowDesc matches shaders/ds41.metal RowDesc");
+struct Csa2MmaParams { uint32_t M, H, D, win_size, comp_len, topk_comp, start_pos, is_prefill, h_offset, stride_k, win_base_pos; float scale; uint32_t use_rows = 0, ratio = 0, topk_stride = 0; };
 struct RingCopyParams { uint32_t old_start, old_cnt, win_size; };
 struct WqbRopeParams { uint32_t M, N, K, start_pos; uint32_t trunk_len = 0, leaf_depth = 1; };
 struct MarkovStepParams {
     uint32_t step,V,D;
     float temperature=0.f,top_p=1.f,u=0.f;
 };
-struct KvFusedParams { uint32_t M; uint32_t start_pos; uint32_t win_size; uint32_t write_ring_start; float eps; uint32_t trunk_len = 0, leaf_depth = 1; };
+struct KvFusedParams { uint32_t M; uint32_t start_pos; uint32_t win_size; uint32_t write_ring_start; float eps; uint32_t trunk_len = 0, leaf_depth = 1; uint32_t use_rows = 0; };
 struct AttnParams {
     uint32_t M, H, D, win_size, comp_len, topk_comp;
     uint32_t start_pos, is_prefill, win_base_pos; float scale;
     uint32_t trunk_len = 0, leaf_depth = 1, alt_comp_pos = 0xFFFFFFFFu, stop_at = 0;
+    uint32_t use_rows = 0, ratio = 0, topk_stride = 0;
 };
 struct EngramParams { uint32_t M, D, hc; float eps, clamp_val; };
-struct CompR2Params { uint32_t M, D, start_pos; float eps; };
+struct CompR2Params { uint32_t M, D, start_pos; float eps; uint32_t use_rows = 0; };
 struct IndexerParams {
     uint32_t M, H, D, comp_len, ratio, topk;
     uint32_t start_pos, offset, is_prefill, use_cand;
     uint32_t is_cand_src, cand_topk_blocks, cand_block_size;
     float weight_scale;
     uint32_t trunk_len = 0, leaf_depth = 1, alt_comp_pos = 0xFFFFFFFFu;
+    uint32_t use_rows = 0, score_stride = 0, topk_stride = 0;
 };
 
 static id<MTLBuffer> build_rope_table(MetalCtx& mtl, uint32_t dim, uint32_t max_seq,
@@ -3446,7 +3449,7 @@ bool DS41Engine::init(const EngineConfig& config) {
     b_attn_o        = mtl.alloc_private_rw(size_t(MC) * 64 * 512 * 2);
     b_kv            = mtl.alloc_private_rw(size_t(MC) * 512 * 2);
     b_kv_norm       = mtl.alloc_private_rw(size_t(MC) * 512 * 2);
-    b_win_concat    = mtl.alloc_private_rw(size_t(MC + 128u) * 512 * 2);
+    b_win_concat    = mtl.alloc_private_rw(size_t(MC + 256u) * 512 * 2);
     b_wo_a          = mtl.alloc_private_rw(size_t(MC) * 8192 * 2);
     b_sub_out       = mtl.alloc_private_rw(size_t(MC) * 5120 * 2);
     b_comp_kv_raw   = mtl.alloc_private_rw(size_t(MC) * 512 * 4);
@@ -5084,6 +5087,28 @@ void DS41Engine::engram_fetch_signal(uint32_t layer_slot, uint32_t start_pos, ui
                  (unsigned long long)unique_rows, (long long)us, (unsigned long long)ev_val);
 }
 
+void DS41Engine::engram_fetch_pair_signal(uint32_t layer_slot, const PrefillPairRun& pair,
+                                          uint16_t* dst, id<MTLSharedEvent> ev, uint64_t ev_val,
+                                          std::chrono::steady_clock::time_point dispatched) {
+    uint64_t u0 = 0, u1 = 0;
+    const uint32_t m0 = pair.lane_rows[0], m1 = pair.lane_rows[1];
+    // Primary lane's compressed-token history lives in engram.seq_cache; the
+    // spare lane's lives in spare.seq. Update and fetch each lane's rows in
+    // its own history, then restore the primary cache.
+    engram.update_tokens(pair.lane_tokens[0], m0, pair.lane_start[0]);
+    engram.fetch_engram_bf16(layer_slot, pair.lane_start[0], m0, dst, &u0);
+    std::swap(engram.seq_cache, spare.seq);
+    engram.update_tokens(pair.lane_tokens[1], m1, pair.lane_start[1]);
+    engram.fetch_engram_bf16(layer_slot, pair.lane_start[1], m1, dst + size_t(m0) * 6144u, &u1);
+    std::swap(engram.seq_cache, spare.seq);
+    ev.signaledValue = ev_val;
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - dispatched).count();
+    std::fprintf(stderr, "[engram] pair layer=%u M=%u+%u start=%u+%u unique=%llu us=%lld ev=%llu\n",
+                 layer_slot == 0u ? 1u : 14u, m0, m1, pair.lane_start[0], pair.lane_start[1],
+                 (unsigned long long)(u0 + u1), (long long)us, (unsigned long long)ev_val);
+}
+
 bool DS41Engine::check_cb_done(id<MTLCommandBuffer> cb, const char* what) {
     if (!cb || cb.status == MTLCommandBufferStatusCompleted) return true;
     const char* desc = cb.error ? cb.error.localizedDescription.UTF8String : nullptr;
@@ -5977,9 +6002,11 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                             const std::vector<EncodedImageSpan>* image_spans,
                             uint32_t prefetch_start, uint32_t prefetch_M,
                             uint32_t trunk_len, uint32_t leaf_depth,
-                            const std::function<bool()>& encoder_checkpoint) {
+                            const std::function<bool()>& encoder_checkpoint,
+                            const PrefillPairRun* pair) {
     @autoreleasepool {
-        GpuLaneBusy lane_busy(gpu_inflight_lanes, 1u << (current_lane_id & 1u));
+        const bool pair_active = pair && pair->active;
+        GpuLaneBusy lane_busy(gpu_inflight_lanes, pair_active ? 3u : (1u << (current_lane_id & 1u)));
         auto t0 = std::chrono::steady_clock::now();
         // All target verification and one-token decode passes must use
         // these reductions. Prefill and DSpark retain their own paths.
@@ -5994,9 +6021,11 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
         const uint32_t n_alt = is_tree ? (M - trunk_len) : 0u;
         const uint32_t tree_trunk = is_tree ? trunk_len : 0u;
 
-        if (live_tokens.size() < start_pos + eff_trunk) live_tokens.resize(start_pos + eff_trunk, 0);
-        std::memcpy(live_tokens.data() + start_pos, token_ids, eff_trunk * sizeof(int32_t));
-        if (live_tokens.size() > start_pos + eff_trunk) live_tokens.resize(start_pos + eff_trunk);
+        if (!pair_active) {
+            if (live_tokens.size() < start_pos + eff_trunk) live_tokens.resize(start_pos + eff_trunk, 0);
+            std::memcpy(live_tokens.data() + start_pos, token_ids, eff_trunk * sizeof(int32_t));
+            if (live_tokens.size() > start_pos + eff_trunk) live_tokens.resize(start_pos + eff_trunk);
+        }
 
         // V13: Staggered L1-first + Double-Buffered Next-Chunk Async Engram Pipeline!
         bool overlap_l1  = (cfg.num_layers > 1);
@@ -6005,7 +6034,24 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
         uint64_t l1_ev = 0, l14_ev = 0;
         dispatch_queue_t eng_q = engram.feeder_queue();
 
-        if (M >= 16u && (overlap_l1 || overlap_l14)) {
+        if (pair_active) {
+            wait_engram_prefetch();
+            l1_ev  = overlap_l1  ? ++eng_event_val[0] : 0;
+            l14_ev = overlap_l14 ? ++eng_event_val[1] : 0;
+            if (overlap_l1 || overlap_l14) {
+                eng_grp = dispatch_group_create();
+                uint16_t* dst0 = (uint16_t*)[b_eng_in[0] contents];
+                uint16_t* dst1 = (uint16_t*)[b_eng_in[1] contents];
+                id<MTLSharedEvent> ev0 = eng_event[0], ev1 = eng_event[1];
+                const auto dispatched = std::chrono::steady_clock::now();
+                DS41Engine* self = this;
+                const PrefillPairRun run = *pair;
+                dispatch_group_async(eng_grp, eng_q, ^{
+                    if (overlap_l1)  self->engram_fetch_pair_signal(0, run, dst0, ev0, l1_ev, dispatched);
+                    if (overlap_l14) self->engram_fetch_pair_signal(1, run, dst1, ev1, l14_ev, dispatched);
+                });
+            }
+        } else if (M >= 16u && (overlap_l1 || overlap_l14)) {
             bool prefetch_hit = (eng_prefetch_M == M && eng_prefetch_start == start_pos);
             if (prefetch_hit) {
                 std::swap(b_eng_in[0], b_eng_next[0]);
@@ -6159,10 +6205,31 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
 
         id<MTLBuffer> shared_comp_kv = b_dummy;
         id<MTLBuffer> shared_idx_k   = b_dummy;
+        id<MTLBuffer> shared_comp_kv0 = b_dummy, shared_comp_kv1 = b_dummy;
+        id<MTLBuffer> shared_idx_k0 = b_dummy, shared_idx_k1 = b_dummy;
         size_t shared_alt_comp_off = 0, shared_alt_idx_off = 0;
         uint32_t shared_alt_comp_pos = 0xFFFFFFFFu;
         uint32_t shared_topk_len = 0;
         bool pre_already_ready = false;
+        // Row-packed pair state. Primary lane rows are [0, lane_rows[0]),
+        // spare lane rows follow. Tail phase starts at layer 20 for CED mode 2.
+        bool pair_tail_phase = false;
+        const uint32_t p_rows[2] = {pair_active ? pair->lane_rows[0] : 0u, pair_active ? pair->lane_rows[1] : 0u};
+        const uint32_t p_start[2] = {pair_active ? pair->lane_start[0] : 0u, pair_active ? pair->lane_start[1] : 0u};
+        const uint32_t p_trows[2] = {pair_active ? pair->rows_tail[0] : 0u, pair_active ? pair->rows_tail[1] : 0u};
+        const uint32_t p_tstart[2] = {pair_active ? pair->start_tail[0] : 0u, pair_active ? pair->start_tail[1] : 0u};
+        uint32_t lane_arows[2] = {0u, 0u}, lane_astart[2] = {0u, 0u}, lane_abase[2] = {0u, 0u};
+        id<MTLBuffer> pair_rows = (pair_active && pair->desc_full) ? pair->desc_full : b_dummy;
+        auto pair_bind_active = [&]() {
+            for (uint32_t l = 0; l < 2u; ++l) {
+                lane_arows[l] = pair_tail_phase ? p_trows[l] : p_rows[l];
+                lane_astart[l] = pair_tail_phase ? p_tstart[l] : p_start[l];
+            }
+            lane_abase[0] = 0u;
+            lane_abase[1] = lane_arows[0];
+            pair_rows = pair_tail_phase ? pair->desc_tail : pair->desc_full;
+        };
+        if (pair_active) pair_bind_active();
 
         bool ready318=false;
         bool ced_encoder_only = false;
@@ -6215,7 +6282,107 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
             id<MTLBuffer> freqs = (L.compress_ratio > 0) ? freqs_comp : freqs_swa;
 
             bool layer20_ced_precomputed = false;
+            auto prep_pair_ced = [&]() {
+                // CED at layer 20 (ratio 1): precompute compressed KV for each
+                // lane's FULL chunk rows, then compact each lane's tail-128 for
+                // layers 20..39. Row descriptors keep both lanes separate.
+                auto set_lane_bufs = [&](uint32_t l, __strong id<MTLBuffer>& ckv, __strong id<MTLBuffer>& ik) {
+                    ckv = (l == 0u) ? C.comp_kv : spare.kv[i].comp_kv;
+                    ik  = (l == 0u) ? C.idx_k  : spare.kv[i].idx_k;
+                };
+                NormParams NP{cur_M, 5120, 1e-20f};
+                mtl.set_pso(enc, PSO_hc_pre_rmsnorm);
+                mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, cur_pre, 0, 1);
+                mtl.set_buf(enc, L.attn_norm, 0, 2); mtl.set_buf(enc, b_x, 0, 3);
+                mtl.set_bytes(enc, &NP, sizeof(NP), 4);
+                mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
+                membar(mtl, enc);
+                encode_bf16_linear(mtl, enc, b_x, L.comp_wkv, b_comp_kv_raw, cur_M, 512, 5120, false);
+                membar(mtl, enc);
+                NormParams NP512{cur_M, 512, 1e-20f};
+                mtl.set_pso(enc, PSO_rmsnorm_bf16);
+                mtl.set_buf(enc, b_comp_kv_raw, 0, 0); mtl.set_buf(enc, L.comp_norm, 0, 1);
+                mtl.set_buf(enc, b_latent, 0, 2); mtl.set_bytes(enc, &NP512, sizeof(NP512), 3);
+                mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
+                membar(mtl, enc);
+                encode_bf16_linear(mtl, enc, b_latent, L.idx_wk, b_comp_gate_raw, cur_M, 128, 512, false);
+                membar(mtl, enc);
+                for (uint32_t l = 0; l < 2u; ++l) {
+                    id<MTLBuffer> ckv, ik;
+                    set_lane_bufs(l, ckv, ik);
+                    const uint32_t ml = p_rows[l], bl = lane_abase[l], sl = p_start[l];
+                    NormParams NP128{ml, 128, 1e-20f};
+                    mtl.set_pso(enc, PSO_rmsnorm_bf16);
+                    mtl.set_buf(enc, b_comp_gate_raw, size_t(bl) * 128u * 2u, 0);
+                    mtl.set_buf(enc, L.idx_k_norm, 0, 1);
+                    mtl.set_buf(enc, ik, size_t(sl) * 128u * 2u, 2);
+                    mtl.set_bytes(enc, &NP128, sizeof(NP128), 3);
+                    mtl.disp_tg(enc, MTLSizeMake(ml, 1, 1), MTLSizeMake(128, 1, 1));
+                    membar(mtl, enc);
+                    RopeParams RPk{ml, 1, 128, 64, sl, 0, 1};
+                    mtl.set_pso(enc, PSO_rope_apply);
+                    mtl.set_buf(enc, ik, size_t(sl) * 128u * 2u, 0);
+                    mtl.set_buf(enc, freqs_comp, 0, 1);
+                    mtl.set_bytes(enc, &RPk, sizeof(RPk), 2);
+                    mtl.disp_th(enc, MTLSizeMake(32, 1, ml), MTLSizeMake(32, 1, 1));
+                    RopeParams RPl{ml, 1, 512, 64, sl, 0, 1};
+                    mtl.set_pso(enc, PSO_rope_apply);
+                    mtl.set_buf(enc, b_latent, size_t(bl) * 512u * 2u, 0);
+                    mtl.set_buf(enc, freqs_comp, 0, 1);
+                    mtl.set_bytes(enc, &RPl, sizeof(RPl), 2);
+                    mtl.disp_th(enc, MTLSizeMake(32, 1, ml), MTLSizeMake(32, 1, 1));
+                    membar(mtl, enc);
+                    AttnParams CP_W{ml, 1, 512, cfg.max_seq_len, 0, 0, sl, 0, 0, 0.0f};
+                    mtl.set_pso(enc, PSO_window_kv_write);
+                    mtl.set_buf(enc, b_latent, size_t(bl) * 512u * 2u, 0);
+                    mtl.set_buf(enc, ckv, 0, 1);
+                    mtl.set_bytes(enc, &CP_W, sizeof(CP_W), 2);
+                    mtl.disp_th(enc, MTLSizeMake(512, ml, 1), MTLSizeMake(128, 1, 1));
+                }
+                if (eff_ced == 2) {
+                    uint32_t tbase = 0u;
+                    for (uint32_t l = 0; l < 2u; ++l) {
+                        const uint32_t ml = p_rows[l], tl = std::min(128u, ml), sk = ml - tl;
+                        const uint32_t src_row = lane_abase[l] + sk;
+                        if (tl > 0u) {
+                            uint32_t h_elems = tl * 4u * 5120u, p_elems = tl * 4u;
+                            mtl.set_pso(enc, PSO_copy_bf16_slice);
+                            mtl.set_buf(enc, cur_h, size_t(src_row) * 4u * 5120u * 2u, 0);
+                            mtl.set_buf(enc, nxt_h, size_t(tbase) * 4u * 5120u * 2u, 1);
+                            mtl.set_bytes(enc, &h_elems, 4, 2);
+                            mtl.disp_th(enc, MTLSizeMake(h_elems, 1, 1), MTLSizeMake(256, 1, 1));
+                            mtl.set_pso(enc, PSO_copy_f32_slice);
+                            mtl.set_buf(enc, cur_pre, size_t(src_row) * 4u * 4u, 0);
+                            mtl.set_buf(enc, nxt_pre, size_t(tbase) * 4u * 4u, 1);
+                            mtl.set_bytes(enc, &p_elems, 4, 2);
+                            mtl.disp_th(enc, MTLSizeMake(p_elems, 1, 1), MTLSizeMake(64, 1, 1));
+                        }
+                        tbase += tl;
+                    }
+                }
+                membar(mtl, enc);
+                if (eff_ced == 1) {
+                    ced_encoder_only = true;
+                    return;
+                }
+                if (eff_ced == 2) {
+                    std::swap(cur_h, nxt_h);
+                    std::swap(cur_pre, nxt_pre);
+                    pair_tail_phase = true;
+                    pair_bind_active();
+                    cur_M = lane_arows[0] + lane_arows[1];
+                    cur_start_pos = lane_astart[0];
+                }
+                shared_comp_kv0 = C.comp_kv; shared_comp_kv1 = spare.kv[i].comp_kv;
+                shared_idx_k0 = C.idx_k; shared_idx_k1 = spare.kv[i].idx_k;
+                layer20_ced_precomputed = true;
+                pre_already_ready = false;
+            };
             if (i == 20 && do_ced_skip) {
+                if (pair_active) {
+                    prep_pair_ced();
+                    if (ced_encoder_only) break;
+                } else {
                 NormParams NP{cur_M, 5120, 1e-20f};
                 mtl.set_pso(enc, PSO_hc_pre_rmsnorm);
                 mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, cur_pre, 0, 1);
@@ -6290,6 +6457,7 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                 shared_idx_k = C.idx_k;
                 layer20_ced_precomputed = true;
                 pre_already_ready = false;
+                }
             }
 
             if (L.engram_slot >= 0) {
@@ -6314,11 +6482,24 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
 
             if (has_mtp && (i == 37 || i == 38 || i == 39)) {
                 uint32_t slot = uint32_t(i - 37);
-                NormParams NP{cur_M, 5120, 0.0f};
-                mtl.set_pso(enc, PSO_collect_hc_mean);
-                mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, b_main_hidden, 0, 1);
-                mtl.set_bytes(enc, &NP, sizeof(NP), 2); mtl.set_bytes(enc, &slot, 4, 3);
-                mtl.disp_th(enc, MTLSizeMake(5120, cur_M, 1), MTLSizeMake(256, 1, 1));
+                if (pair_active) {
+                    for (uint32_t l = 0; l < 2u; ++l) {
+                        id<MTLBuffer> dst = (l == 0u) ? b_main_hidden : spare.hidden;
+                        if (!dst || lane_arows[l] == 0u) continue;
+                        NormParams NP{lane_arows[l], 5120, 0.0f};
+                        mtl.set_pso(enc, PSO_collect_hc_mean);
+                        mtl.set_buf(enc, cur_h, size_t(lane_abase[l]) * 4u * 5120u * 2u, 0);
+                        mtl.set_buf(enc, dst, 0, 1);
+                        mtl.set_bytes(enc, &NP, sizeof(NP), 2); mtl.set_bytes(enc, &slot, 4, 3);
+                        mtl.disp_th(enc, MTLSizeMake(5120, lane_arows[l], 1), MTLSizeMake(256, 1, 1));
+                    }
+                } else {
+                    NormParams NP{cur_M, 5120, 0.0f};
+                    mtl.set_pso(enc, PSO_collect_hc_mean);
+                    mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, b_main_hidden, 0, 1);
+                    mtl.set_bytes(enc, &NP, sizeof(NP), 2); mtl.set_bytes(enc, &slot, 4, 3);
+                    mtl.disp_th(enc, MTLSizeMake(5120, cur_M, 1), MTLSizeMake(256, 1, 1));
+                }
             }
             // WAVE 1: skipped completely on 34/40 layers because previous layer's hc_post_rms_pre_norm already computed b_inv_rms & b_x!
             uint32_t rows234[12]={};
@@ -6362,8 +6543,36 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
             uint32_t cur_eff_trunk = is_tree ? eff_trunk : cur_M;
             bool do_kv_src = false, do_idx_src = false, do_tree_alt_comp = false;
             uint32_t kv_src_slot = (i == 2) ? 0u : ((i == 8) ? 1u : ((i == 14) ? 2u : 3u));
+            uint32_t p_clen[2] = {0u, 0u}, p_cstart[2] = {0u, 0u}, p_nnew[2] = {0u, 0u}, p_cbase[2] = {0u, 0u};
+            uint32_t p_cmax = 0u, p_nnew_tot = 0u;
             if (L.compress_ratio > 0) {
                 ratio = (uint32_t)L.compress_ratio;
+                if (pair_active) {
+                    for (uint32_t l = 0; l < 2u; ++l) {
+                        p_clen[l] = (lane_astart[l] + lane_arows[l]) / ratio;
+                        p_cstart[l] = lane_astart[l] / ratio;
+                        p_nnew[l] = layer20_ced_precomputed ? 0u : (p_clen[l] - p_cstart[l]);
+                        p_cbase[l] = p_nnew_tot;
+                        p_nnew_tot += p_nnew[l];
+                        p_cmax = std::max(p_cmax, p_clen[l]);
+                    }
+                    comp_len = p_cmax;
+                    comp_start = p_cstart[0];
+                    n_new_comp = p_nnew_tot;
+                    end_pos = lane_astart[0] + lane_arows[0];
+                    do_kv_src = (L.is_kv_source && !layer20_ced_precomputed);
+                    shared_alt_comp_pos = 0xFFFFFFFFu;
+                    if (do_kv_src) {
+                        shared_comp_kv = C.comp_kv; shared_idx_k = C.idx_k;
+                        shared_comp_kv0 = C.comp_kv; shared_comp_kv1 = spare.kv[i].comp_kv;
+                        shared_idx_k0 = C.idx_k; shared_idx_k1 = spare.kv[i].idx_k;
+                    }
+                    if (L.is_index_source) {
+                        if (p_cmax == 0u) shared_topk_len = 0u;
+                        else { shared_topk_len = std::min(512u, p_cmax); do_idx_src = true; }
+                    }
+                    topk_comp = shared_topk_len;
+                } else {
                 end_pos = cur_start_pos + cur_eff_trunk;
                 comp_len = end_pos / ratio;
                 comp_start = cur_start_pos / ratio;
@@ -6388,6 +6597,7 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                     else { shared_topk_len = std::min(512u, comp_len); do_idx_src = true; }
                 }
                 topk_comp = shared_topk_len;
+                }
             }
 
             // WAVE 2 (CONCURRENT): hc_attn_dots + wq_a + wkv + comp_wkv/wgate + idx_weights_proj (+ ring copy if multi-tok start_pos>0)!
@@ -6403,7 +6613,23 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
             bool need_win_concat = (!direct_ring && cur_M > 1u && cur_start_pos > 0u && !(do_ced_skip && i >= 20));
             uint32_t old_cnt = need_win_concat ? std::min(cur_start_pos, 128u) : 0u;
             uint32_t old_start = need_win_concat ? (cur_start_pos - old_cnt) : 0u;
-            if (need_win_concat) {
+            uint32_t p_prefix[2] = {0u, 0u}, p_wbase[2] = {0u, 0u};
+            if (pair_active) {
+                uint32_t wacc = 0u;
+                for (uint32_t l = 0; l < 2u; ++l) {
+                    p_prefix[l] = (pair_tail_phase || lane_astart[l] == 0u) ? 0u : std::min(lane_astart[l], 128u);
+                    p_wbase[l] = wacc;
+                    wacc += p_prefix[l] + lane_arows[l];
+                    if (p_prefix[l] > 0u) {
+                        RingCopyParams RCP{lane_astart[l] - p_prefix[l], p_prefix[l], 256u};
+                        mtl.set_pso(enc, PSO_copy_ring_to_linear);
+                        mtl.set_buf(enc, (l == 0u) ? C.win_kv : spare.kv[i].win_kv, 0, 0);
+                        mtl.set_buf(enc, b_win_concat, size_t(p_wbase[l]) * 512u * 2u, 1);
+                        mtl.set_bytes(enc, &RCP, sizeof(RCP), 2);
+                        mtl.disp_th(enc, MTLSizeMake(128, p_prefix[l], 1), MTLSizeMake(128, 1, 1));
+                    }
+                }
+            } else if (need_win_concat) {
                 RingCopyParams RCP{old_start, old_cnt, 256u};
                 mtl.set_pso(enc, PSO_copy_ring_to_linear);
                 mtl.set_buf(enc, C.win_kv, 0, 0); mtl.set_buf(enc, b_win_concat, 0, 1);
@@ -6428,7 +6654,7 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
             // Only small ordered batches read the window directly.
             // Their register-resident normalization preserves the eight
             // original partial sums. The ring write is independent of Q.
-            const bool direct_norm=direct_ring && mtl.ordered && cur_M>0u;
+            const bool direct_norm=!pair_active && direct_ring && mtl.ordered && cur_M>0u;
             if(!hit234 && !direct_norm)encode_hc_sinkhorn(mtl, enc, b_hc_mixes, L.hc_attn_scale, L.hc_attn_base, nxt_pre, b_post, b_comb, cur_M);
             if(!hit234){
                 NormParams NP{cur_M, 1280, 1e-20f};
@@ -6438,6 +6664,19 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                 mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
             }
             auto write_window=[&](){
+                if (pair_active) {
+                    KvFusedParams KP{cur_M, 0u, 256u, 0u, 1e-20f, 0u, 1u, 1u};
+                    mtl.set_pso(enc, PSO_kv_norm_rope_win_write);
+                    mtl.set_buf(enc, b_kv, 0, 0); mtl.set_buf(enc, L.kv_norm, 0, 1);
+                    mtl.set_buf(enc, freqs, 0, 2);
+                    mtl.set_buf(enc, b_win_concat, 0, 3);
+                    mtl.set_buf(enc, C.win_kv, 0, 4);
+                    mtl.set_bytes(enc, &KP, sizeof(KP), 5);
+                    mtl.set_buf(enc, spare.kv[i].win_kv, 0, 6);
+                    mtl.set_buf(enc, pair_rows, 0, 7);
+                    mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(128, 1, 1));
+                    return;
+                }
                 uint32_t w_start = (cur_M > 128) ? (cur_M - 128) : 0;
                 KvFusedParams KP{cur_M, cur_start_pos, 256, w_start, 1e-20f, tree_trunk, leaf_depth};
                 mtl.set_pso(enc,direct_norm?PSO_kv163_3:PSO_kv_norm_rope_win_write);
@@ -6445,11 +6684,39 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                 mtl.set_buf(enc, freqs, 0, 2);
                 mtl.set_buf(enc, (need_win_concat ? b_win_concat : b_kv_norm), (need_win_concat ? size_t(old_cnt) * 512 * 2 : 0), 3);
                 mtl.set_buf(enc, C.win_kv, 0, 4); mtl.set_bytes(enc, &KP, sizeof(KP), 5);
+                mtl.set_buf(enc, b_dummy, 0, 6);
+                mtl.set_buf(enc, b_dummy, 0, 7);
                 mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(128, 1, 1));
             };
             if(!direct_norm)write_window();
             if (do_kv_src) {
                 if (ratio == 2) {
+                    if (pair_active) {
+                        if (n_new_comp > 0 && pair->desc_comp) {
+                            CompR2Params CP{cur_M, 512, 0u, 1e-20f, 1u};
+                            mtl.set_pso(enc, PSO_compressor_r2_pool);
+                            mtl.set_buf(enc, b_comp_kv_raw, 0, 0); mtl.set_buf(enc, b_comp_gate_raw, 0, 1);
+                            mtl.set_buf(enc, C.comp_kv_st, 0, 2); mtl.set_buf(enc, C.comp_sc_st, 0, 3);
+                            mtl.set_buf(enc, L.comp_norm, 0, 4); mtl.set_buf(enc, b_latent, 0, 5);
+                            mtl.set_bytes(enc, &CP, sizeof(CP), 6);
+                            mtl.set_buf(enc, spare.kv[i].comp_kv_st, 0, 7);
+                            mtl.set_buf(enc, spare.kv[i].comp_sc_st, 0, 8);
+                            mtl.set_buf(enc, pair->desc_comp, 0, 9);
+                            mtl.disp_tg(enc, MTLSizeMake(n_new_comp, 1, 1), MTLSizeMake(512, 1, 1));
+                        }
+                        if (n_new_comp > 0) membar(mtl, enc);
+                        for (uint32_t l = 0; l < 2u; ++l) {
+                            if (((lane_astart[l] + lane_arows[l]) & 1u) == 0u || lane_arows[l] == 0u) continue;
+                            uint32_t last_idx = lane_arows[l] - 1u;
+                            mtl.set_pso(enc, PSO_compressor_r2_save_tail);
+                            mtl.set_buf(enc, b_comp_kv_raw, size_t(lane_abase[l]) * 512u * 4u, 0);
+                            mtl.set_buf(enc, b_comp_gate_raw, size_t(lane_abase[l]) * 512u * 4u, 1);
+                            mtl.set_buf(enc, (l == 0u) ? C.comp_kv_st : spare.kv[i].comp_kv_st, 0, 2);
+                            mtl.set_buf(enc, (l == 0u) ? C.comp_sc_st : spare.kv[i].comp_sc_st, 0, 3);
+                            mtl.set_bytes(enc, &last_idx, 4, 4);
+                            mtl.disp_th(enc, MTLSizeMake(512, 1, 1), MTLSizeMake(256, 1, 1));
+                        }
+                    } else {
                     if (return_all_logits && cur_M <= 12 && (i == 2 || i == 8 || i == 14)) {
                         int rs = (i == 2) ? 0 : ((i == 8) ? 1 : 2);
                         mtl.set_pso(enc, PSO_save_r2_verify_snap);
@@ -6465,6 +6732,8 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                         mtl.set_buf(enc, C.comp_kv_st, 0, 2); mtl.set_buf(enc, C.comp_sc_st, 0, 3);
                         mtl.set_buf(enc, L.comp_norm, 0, 4); mtl.set_buf(enc, b_latent, 0, 5);
                         mtl.set_bytes(enc, &CP, sizeof(CP), 6);
+                        mtl.set_buf(enc, C.comp_kv_st, 0, 7); mtl.set_buf(enc, C.comp_sc_st, 0, 8);
+                        mtl.set_buf(enc, b_dummy, 0, 9);
                         mtl.disp_tg(enc, MTLSizeMake(n_new_comp, 1, 1), MTLSizeMake(512, 1, 1));
                     }
                     if (do_tree_alt_comp) {
@@ -6483,6 +6752,7 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                         mtl.set_buf(enc, C.comp_kv_st, 0, 2); mtl.set_buf(enc, C.comp_sc_st, 0, 3);
                         mtl.set_bytes(enc, &last_idx, 4, 4);
                         mtl.disp_th(enc, MTLSizeMake(512, 1, 1), MTLSizeMake(256, 1, 1));
+                    }
                     }
                 } else {
                     NormParams NP{cur_M, 512, 1e-20f};
@@ -6540,25 +6810,57 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
             // WAVE 5: SKIPPED COMPLETELY on normal decode layers when wqb_fused_rope == true!
             if (!wqb_fused_rope || (do_kv_src && (n_new_comp > 0 || do_tree_alt_comp)) || do_idx_src) {
                 if (!wqb_fused_rope) {
-                    RopeParams RP{cur_M, 64, 512, 64, cur_start_pos, 0, 1, tree_trunk, leaf_depth};
-                    mtl.set_pso(enc, PSO_rope_apply);
-                    mtl.set_buf(enc, b_q, 0, 0); mtl.set_buf(enc, freqs, 0, 1);
-                    mtl.set_bytes(enc, &RP, sizeof(RP), 2);
-                    mtl.disp_th(enc, MTLSizeMake(32, 64, cur_M), MTLSizeMake(32, 4, 1));
+                    if (pair_active) {
+                        for (uint32_t l = 0; l < 2u; ++l) {
+                            if (lane_arows[l] == 0u) continue;
+                            RopeParams RP{lane_arows[l], 64, 512, 64, lane_astart[l], 0, 1};
+                            mtl.set_pso(enc, PSO_rope_apply);
+                            mtl.set_buf(enc, b_q, size_t(lane_abase[l]) * 64u * 512u * 2u, 0);
+                            mtl.set_buf(enc, freqs, 0, 1);
+                            mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                            mtl.disp_th(enc, MTLSizeMake(32, 64, lane_arows[l]), MTLSizeMake(32, 4, 1));
+                        }
+                    } else {
+                        RopeParams RP{cur_M, 64, 512, 64, cur_start_pos, 0, 1, tree_trunk, leaf_depth};
+                        mtl.set_pso(enc, PSO_rope_apply);
+                        mtl.set_buf(enc, b_q, 0, 0); mtl.set_buf(enc, freqs, 0, 1);
+                        mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                        mtl.disp_th(enc, MTLSizeMake(32, 64, cur_M), MTLSizeMake(32, 4, 1));
+                    }
                 }
                 if (do_kv_src && n_new_comp > 0) {
-                    NormParams NP{n_new_comp, 128, 1e-20f};
-                    mtl.set_pso(enc, PSO_rmsnorm_bf16);
-                    mtl.set_buf(enc, b_comp_gate_raw, 0, 0); mtl.set_buf(enc, L.idx_k_norm, 0, 1);
-                    mtl.set_buf(enc, C.idx_k, size_t(comp_start) * 128 * 2, 2);
-                    mtl.set_bytes(enc, &NP, sizeof(NP), 3);
-                    mtl.disp_tg(enc, MTLSizeMake(n_new_comp, 1, 1), MTLSizeMake(128, 1, 1));
+                    if (pair_active) {
+                        for (uint32_t l = 0; l < 2u; ++l) {
+                            if (p_nnew[l] == 0u) continue;
+                            id<MTLBuffer> ik = (l == 0u) ? C.idx_k : spare.kv[i].idx_k;
+                            NormParams NP{p_nnew[l], 128, 1e-20f};
+                            mtl.set_pso(enc, PSO_rmsnorm_bf16);
+                            mtl.set_buf(enc, b_comp_gate_raw, size_t(p_cbase[l]) * 128u * 2u, 0);
+                            mtl.set_buf(enc, L.idx_k_norm, 0, 1);
+                            mtl.set_buf(enc, ik, size_t(p_cstart[l]) * 128u * 2u, 2);
+                            mtl.set_bytes(enc, &NP, sizeof(NP), 3);
+                            mtl.disp_tg(enc, MTLSizeMake(p_nnew[l], 1, 1), MTLSizeMake(128, 1, 1));
+                            RopeParams RP{p_nnew[l], 1, 512, 64, p_cstart[l] * ratio, 0, ratio};
+                            mtl.set_pso(enc, PSO_rope_apply);
+                            mtl.set_buf(enc, b_latent, size_t(p_cbase[l]) * 512u * 2u, 0);
+                            mtl.set_buf(enc, freqs_comp, 0, 1);
+                            mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                            mtl.disp_th(enc, MTLSizeMake(32, 1, p_nnew[l]), MTLSizeMake(32, 1, 1));
+                        }
+                    } else {
+                        NormParams NP{n_new_comp, 128, 1e-20f};
+                        mtl.set_pso(enc, PSO_rmsnorm_bf16);
+                        mtl.set_buf(enc, b_comp_gate_raw, 0, 0); mtl.set_buf(enc, L.idx_k_norm, 0, 1);
+                        mtl.set_buf(enc, C.idx_k, size_t(comp_start) * 128 * 2, 2);
+                        mtl.set_bytes(enc, &NP, sizeof(NP), 3);
+                        mtl.disp_tg(enc, MTLSizeMake(n_new_comp, 1, 1), MTLSizeMake(128, 1, 1));
 
-                    RopeParams RP{n_new_comp, 1, 512, 64, comp_start * ratio, 0, ratio};
-                    mtl.set_pso(enc, PSO_rope_apply);
-                    mtl.set_buf(enc, b_latent, 0, 0); mtl.set_buf(enc, freqs_comp, 0, 1);
-                    mtl.set_bytes(enc, &RP, sizeof(RP), 2);
-                    mtl.disp_th(enc, MTLSizeMake(32, 1, n_new_comp), MTLSizeMake(32, 1, 1));
+                        RopeParams RP{n_new_comp, 1, 512, 64, comp_start * ratio, 0, ratio};
+                        mtl.set_pso(enc, PSO_rope_apply);
+                        mtl.set_buf(enc, b_latent, 0, 0); mtl.set_buf(enc, freqs_comp, 0, 1);
+                        mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                        mtl.disp_th(enc, MTLSizeMake(32, 1, n_new_comp), MTLSizeMake(32, 1, 1));
+                    }
                 }
                 if (do_kv_src && do_tree_alt_comp) {
                     NormParams NP{n_alt, 128, 1e-20f};
@@ -6577,29 +6879,61 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                     mtl.disp_th(enc, MTLSizeMake(32, 1, n_alt), MTLSizeMake(32, 1, 1));
                 }
                 if (do_idx_src) {
-                    RopeParams RP{cur_M, 32, 128, 64, cur_start_pos, 0, 1, tree_trunk, leaf_depth};
-                    mtl.set_pso(enc, PSO_rope_apply);
-                    mtl.set_buf(enc, b_idx_q, 0, 0); mtl.set_buf(enc, freqs_comp, 0, 1);
-                    mtl.set_bytes(enc, &RP, sizeof(RP), 2);
-                    mtl.disp_th(enc, MTLSizeMake(32, 32, cur_M), MTLSizeMake(32, 4, 1));
+                    if (pair_active) {
+                        for (uint32_t l = 0; l < 2u; ++l) {
+                            if (lane_arows[l] == 0u) continue;
+                            RopeParams RP{lane_arows[l], 32, 128, 64, lane_astart[l], 0, 1};
+                            mtl.set_pso(enc, PSO_rope_apply);
+                            mtl.set_buf(enc, b_idx_q, size_t(lane_abase[l]) * 32u * 128u * 2u, 0);
+                            mtl.set_buf(enc, freqs_comp, 0, 1);
+                            mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                            mtl.disp_th(enc, MTLSizeMake(32, 32, lane_arows[l]), MTLSizeMake(32, 4, 1));
+                        }
+                    } else {
+                        RopeParams RP{cur_M, 32, 128, 64, cur_start_pos, 0, 1, tree_trunk, leaf_depth};
+                        mtl.set_pso(enc, PSO_rope_apply);
+                        mtl.set_buf(enc, b_idx_q, 0, 0); mtl.set_buf(enc, freqs_comp, 0, 1);
+                        mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                        mtl.disp_th(enc, MTLSizeMake(32, 32, cur_M), MTLSizeMake(32, 4, 1));
+                    }
                 }
                 membar(mtl, enc);
             }
 
             if (do_kv_src && (n_new_comp > 0 || do_tree_alt_comp)) {
                 if (n_new_comp > 0) {
-                    RopeParams RP{n_new_comp, 1, 128, 64, comp_start * ratio, 0, ratio};
-                    mtl.set_pso(enc, PSO_rope_apply);
-                    mtl.set_buf(enc, C.idx_k, size_t(comp_start) * 128 * 2, 0);
-                    mtl.set_buf(enc, freqs_comp, 0, 1);
-                    mtl.set_bytes(enc, &RP, sizeof(RP), 2);
-                    mtl.disp_th(enc, MTLSizeMake(32, 1, n_new_comp), MTLSizeMake(32, 1, 1));
+                    if (pair_active) {
+                        for (uint32_t l = 0; l < 2u; ++l) {
+                            if (p_nnew[l] == 0u) continue;
+                            id<MTLBuffer> ik = (l == 0u) ? C.idx_k : spare.kv[i].idx_k;
+                            id<MTLBuffer> ckv = (l == 0u) ? C.comp_kv : spare.kv[i].comp_kv;
+                            RopeParams RP{p_nnew[l], 1, 128, 64, p_cstart[l] * ratio, 0, ratio};
+                            mtl.set_pso(enc, PSO_rope_apply);
+                            mtl.set_buf(enc, ik, size_t(p_cstart[l]) * 128u * 2u, 0);
+                            mtl.set_buf(enc, freqs_comp, 0, 1);
+                            mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                            mtl.disp_th(enc, MTLSizeMake(32, 1, p_nnew[l]), MTLSizeMake(32, 1, 1));
+                            AttnParams CP_W{p_nnew[l], 1, 512, cfg.max_seq_len, 0, 0, p_cstart[l], 0, 0, 0.0f};
+                            mtl.set_pso(enc, PSO_window_kv_write);
+                            mtl.set_buf(enc, b_latent, size_t(p_cbase[l]) * 512u * 2u, 0);
+                            mtl.set_buf(enc, ckv, 0, 1);
+                            mtl.set_bytes(enc, &CP_W, sizeof(CP_W), 2);
+                            mtl.disp_th(enc, MTLSizeMake(512, p_nnew[l], 1), MTLSizeMake(128, 1, 1));
+                        }
+                    } else {
+                        RopeParams RP{n_new_comp, 1, 128, 64, comp_start * ratio, 0, ratio};
+                        mtl.set_pso(enc, PSO_rope_apply);
+                        mtl.set_buf(enc, C.idx_k, size_t(comp_start) * 128 * 2, 0);
+                        mtl.set_buf(enc, freqs_comp, 0, 1);
+                        mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                        mtl.disp_th(enc, MTLSizeMake(32, 1, n_new_comp), MTLSizeMake(32, 1, 1));
 
-                    AttnParams CP_W{n_new_comp, 1, 512, cfg.max_seq_len, 0, 0, comp_start, 0, 0, 0.0f};
-                    mtl.set_pso(enc, PSO_window_kv_write);
-                    mtl.set_buf(enc, b_latent, 0, 0); mtl.set_buf(enc, C.comp_kv, 0, 1);
-                    mtl.set_bytes(enc, &CP_W, sizeof(CP_W), 2);
-                    mtl.disp_th(enc, MTLSizeMake(512, n_new_comp, 1), MTLSizeMake(128, 1, 1));
+                        AttnParams CP_W{n_new_comp, 1, 512, cfg.max_seq_len, 0, 0, comp_start, 0, 0, 0.0f};
+                        mtl.set_pso(enc, PSO_window_kv_write);
+                        mtl.set_buf(enc, b_latent, 0, 0); mtl.set_buf(enc, C.comp_kv, 0, 1);
+                        mtl.set_bytes(enc, &CP_W, sizeof(CP_W), 2);
+                        mtl.disp_th(enc, MTLSizeMake(512, n_new_comp, 1), MTLSizeMake(128, 1, 1));
+                    }
                 }
                 if (do_tree_alt_comp) {
                     RopeParams RP{n_alt, 1, 128, 64, shared_alt_comp_pos * ratio, 0, 0};
@@ -6622,8 +6956,14 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
             if (do_idx_src) {
                 IndexerParams IP{cur_M, 32, 128, comp_len, ratio, shared_topk_len, cur_start_pos, 0,
                                  uint32_t(is_prefill), 0, 0, 2048, 8, 1.0f / 64.0f, tree_trunk, leaf_depth, shared_alt_comp_pos};
+                if (pair_active) {
+                    IP.start_pos = lane_astart[0];
+                    IP.use_rows = 1u;
+                    IP.score_stride = comp_len;
+                    IP.topk_stride = shared_topk_len;
+                }
                 if (comp_len > shared_topk_len) {
-                    if (cur_M <= 5u && comp_len >= 4096u) {
+                    if (!pair_active && cur_M <= 5u && comp_len >= 4096u) {
                         mtl.set_pso(enc, PSO_indexer_scores_mpp_v15);
                         mtl.set_buf(enc, b_idx_q, 0, 0); mtl.set_buf(enc, shared_idx_k, 0, 1);
                         mtl.set_buf(enc, b_idx_w, 0, 2); mtl.set_buf(enc, b_idx_scores, 0, 3);
@@ -6632,20 +6972,32 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                         mtl.disp_tg(enc, MTLSizeMake((comp_len + 63) / 64, 1, 1), MTLSizeMake(128, 1, 1));
                     } else {
                         mtl.set_pso(enc, PSO_indexer_scores_mma);
-                        mtl.set_buf(enc, b_idx_q, 0, 0); mtl.set_buf(enc, shared_idx_k, 0, 1);
+                        mtl.set_buf(enc, b_idx_q, 0, 0);
+                        mtl.set_buf(enc, pair_active ? shared_idx_k0 : shared_idx_k, 0, 1);
                         mtl.set_buf(enc, b_idx_w, 0, 2); mtl.set_buf(enc, b_idx_scores, 0, 3);
                         mtl.set_bytes(enc, &IP, sizeof(IP), 4);
                         mtl.set_buf(enc, b_tree_idx_k, shared_alt_idx_off, 5);
+                        mtl.set_buf(enc, pair_active ? shared_idx_k1 : b_dummy, 0, 6);
+                        mtl.set_buf(enc, pair_active ? pair_rows : b_dummy, 0, 7);
                         mtl.disp_tg(enc, MTLSizeMake((comp_len + 63) / 64, cur_M, 1), MTLSizeMake(128, 1, 1));
                     }
                     if(overlap_query)project_query();
                     membar(mtl, enc);
                 }
-                const bool wide_selection=cur_M<=12u && comp_len>shared_topk_len;
+                const bool wide_selection=!pair_active && cur_M<=12u && comp_len>shared_topk_len;
+                if (pair_active) {
+                    mtl.set_pso(enc, PSO_exact_index_select);
+                    mtl.set_buf(enc, b_idx_scores, 0, 0); mtl.set_buf(enc, b_idx_topk, 0, 1);
+                    mtl.set_bytes(enc, &IP, sizeof(IP), 2);
+                    mtl.set_buf(enc, pair_rows, 0, 3);
+                    mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256u, 1, 1));
+                } else {
                 mtl.set_pso(enc,wide_selection?PSO_idx93_1024_11_1_1_0:PSO_exact_index_select);
                 mtl.set_buf(enc, b_idx_scores, 0, 0); mtl.set_buf(enc, b_idx_topk, 0, 1);
                 mtl.set_bytes(enc, &IP, sizeof(IP), 2);
+                mtl.set_buf(enc, b_dummy, 0, 3);
                 mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(wide_selection?1024u:256u, 1, 1));
+                }
                 membar(mtl, enc);
             }
 
@@ -6654,14 +7006,14 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
             if(do_kv_src || do_idx_src || L.is_index_source || L.is_kv_source)ready318=false;
             // WAVE 6: CSA2 Attention WITH FUSED INVERSE-ROPE (8-SG Split-K for M<=8, 32x64 MMA for M>=16!)
             {
-                bool use_linear_win = (!direct_ring && cur_M > 1u);
-                uint32_t win_base = need_win_concat ? old_start : (use_linear_win ? cur_start_pos : 0u);
-                id<MTLBuffer> win_buf = need_win_concat ? b_win_concat : (use_linear_win ? b_kv_norm : C.win_kv);
+                bool use_linear_win = pair_active ? true : (!direct_ring && cur_M > 1u);
+                uint32_t win_base = pair_active ? 0u : (need_win_concat ? old_start : (use_linear_win ? cur_start_pos : 0u));
+                id<MTLBuffer> win_buf = pair_active ? b_win_concat : (need_win_concat ? b_win_concat : (use_linear_win ? b_kv_norm : C.win_kv));
                 // A row's numerical reduction order is set by its position.
                 // If the batch straddles the changeover, retain the sparse
                 // result for every early row including branches of the tree.
                 const uint32_t boundary=ratio*96u;
-                bool use_tiles=fast_attention && direct_ring && topk_comp>=96u && topk_comp<=512u &&
+                bool use_tiles=!pair_active && fast_attention && direct_ring && topk_comp>=96u && topk_comp<=512u &&
                    b_idx_scores.length>=size_t(cur_M)*64u*640u*sizeof(float);
                 if(use_tiles){
                     AttnParams AP{cur_M,64,512,128,comp_len,topk_comp,cur_start_pos,0,0,1.0f/std::sqrt(512.0f),tree_trunk,leaf_depth,shared_alt_comp_pos};
@@ -6727,19 +7079,27 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                     AttnParams AP{cur_M, 64, 512, 128, comp_len, topk_comp, cur_start_pos, uint32_t(use_linear_win), win_base, 1.0f / std::sqrt(512.0f), tree_trunk, leaf_depth, shared_alt_comp_pos};
                     if(use_tiles)AP.stop_at=boundary;
                     if(direct102)AP.win_base_pos=ratio;
-                    const bool short44=direct_ring && topk_comp==0u && cur_M<=12u;
+                    if (pair_active) {
+                        AP.start_pos = lane_astart[0];
+                        AP.is_prefill = 1u;
+                        AP.win_base_pos = 0u;
+                        AP.use_rows = 1u; AP.ratio = ratio; AP.topk_stride = topk_comp;
+                    }
+                    const bool short44=!pair_active && direct_ring && topk_comp==0u && cur_M<=12u;
                     const bool full44=short44 && cur_start_pos>=127u;
                     if(direct102)mtl.set_pso(enc,cur_start_pos>=127u?PSO_partial100_2_2_1_0_0:PSO_partial100_4_0_0_0_0);
                     else mtl.set_pso(enc,short44?(full44?PSO_short44_2_0_1_1:PSO_short44_4_0_0_0):PSO_csa2_sparse_attn_decode_v4);
                     mtl.set_buf(enc, b_q, 0, 0);
                     mtl.set_buf(enc, win_buf, 0, 1);
-                    mtl.set_buf(enc, shared_comp_kv, 0, 2);
+                    mtl.set_buf(enc, pair_active ? shared_comp_kv0 : shared_comp_kv, 0, 2);
                     mtl.set_buf(enc, b_idx_topk, 0, 3);
                     mtl.set_buf(enc, L.attn_sink, 0, 4);
                     mtl.set_buf(enc, freqs, 0, 5);
                     mtl.set_buf(enc, b_attn_o, 0, 6);
                     mtl.set_bytes(enc, &AP, sizeof(AP), 7);
                     mtl.set_buf(enc, b_tree_comp_kv, shared_alt_comp_off, 8);
+                    mtl.set_buf(enc, pair_active ? shared_comp_kv1 : b_dummy, 0, 9);
+                    mtl.set_buf(enc, pair_active ? pair_rows : b_dummy, 0, 10);
                     mtl.disp_tg(enc, MTLSizeMake(64, cur_M, 1), MTLSizeMake(256, 1, 1));
                     membar(mtl, enc);
                 } else {
@@ -6748,13 +7108,19 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                     bool use_csa2_v13 = (size_t(cfg.max_seq_len) * 4u >= size_t(64u) * stride_k * 2u);
                     if (use_csa2_v13) {
                         Csa2MmaParams CP{cur_M, 64, 512, 128, comp_len, topk_comp, cur_start_pos, uint32_t(use_linear_win), 0u, stride_k, win_base, 1.0f / std::sqrt(512.0f)};
+                        if (pair_active) {
+                            CP.start_pos = lane_astart[0]; CP.is_prefill = 1u; CP.win_base_pos = 0u;
+                            CP.use_rows = 1u; CP.ratio = ratio; CP.topk_stride = topk_comp;
+                        }
                         mtl.set_pso(enc, PSO_csa2_qk_64x64_mpp_v13);
                         mtl.set_buf(enc, b_q, 0, 0);
                         mtl.set_buf(enc, win_buf, 0, 1);
-                        mtl.set_buf(enc, shared_comp_kv, 0, 2);
+                        mtl.set_buf(enc, pair_active ? shared_comp_kv0 : shared_comp_kv, 0, 2);
                         mtl.set_buf(enc, b_idx_topk, 0, 3);
                         mtl.set_buf(enc, b_idx_scores, 0, 4);
                         mtl.set_bytes(enc, &CP, sizeof(CP), 5);
+                        mtl.set_buf(enc, pair_active ? shared_comp_kv1 : b_dummy, 0, 6);
+                        mtl.set_buf(enc, pair_active ? pair_rows : b_dummy, 0, 7);
                         mtl.disp_tg(enc, MTLSizeMake(k_blks, cur_M, 1), MTLSizeMake(128, 1, 1));
                         membar(mtl, enc);
 
@@ -6762,29 +7128,38 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                         mtl.set_buf(enc, b_idx_scores, 0, 0);
                         mtl.set_buf(enc, L.attn_sink, 0, 1);
                         mtl.set_bytes(enc, &CP, sizeof(CP), 2);
+                        mtl.set_buf(enc, pair_active ? pair_rows : b_dummy, 0, 3);
                         mtl.disp_tg(enc, MTLSizeMake(64, cur_M, 1), MTLSizeMake(32, 1, 1));
                         membar(mtl, enc);
 
                         mtl.set_pso(enc, PSO_csa2_pv_64x64_mpp_v13);
                         mtl.set_buf(enc, b_idx_scores, 0, 0);
                         mtl.set_buf(enc, win_buf, 0, 1);
-                        mtl.set_buf(enc, shared_comp_kv, 0, 2);
+                        mtl.set_buf(enc, pair_active ? shared_comp_kv0 : shared_comp_kv, 0, 2);
                         mtl.set_buf(enc, b_idx_topk, 0, 3);
                         mtl.set_buf(enc, freqs, 0, 4);
                         mtl.set_buf(enc, b_attn_o, 0, 5);
                         mtl.set_bytes(enc, &CP, sizeof(CP), 6);
+                        mtl.set_buf(enc, pair_active ? shared_comp_kv1 : b_dummy, 0, 7);
+                        mtl.set_buf(enc, pair_active ? pair_rows : b_dummy, 0, 8);
                         mtl.disp_tg(enc, MTLSizeMake(8, cur_M, 1), MTLSizeMake(128, 1, 1));
                         membar(mtl, enc);
                     } else {
                         for (uint32_t hh = 0; hh < 64; hh += 32) {
                             Csa2MmaParams CP{cur_M, 64, 512, 128, comp_len, topk_comp, cur_start_pos, uint32_t(use_linear_win), hh, stride_k, win_base, 1.0f / std::sqrt(512.0f)};
+                            if (pair_active) {
+                                CP.start_pos = lane_astart[0]; CP.is_prefill = 1u; CP.win_base_pos = 0u;
+                                CP.use_rows = 1u; CP.ratio = ratio; CP.topk_stride = topk_comp;
+                            }
                             mtl.set_pso(enc, PSO_csa2_qk_32x64_mma);
                             mtl.set_buf(enc, b_q, 0, 0);
                             mtl.set_buf(enc, win_buf, 0, 1);
-                            mtl.set_buf(enc, shared_comp_kv, 0, 2);
+                            mtl.set_buf(enc, pair_active ? shared_comp_kv0 : shared_comp_kv, 0, 2);
                             mtl.set_buf(enc, b_idx_topk, 0, 3);
                             mtl.set_buf(enc, b_moe_sorted_out, 0, 4);
                             mtl.set_bytes(enc, &CP, sizeof(CP), 5);
+                            mtl.set_buf(enc, pair_active ? shared_comp_kv1 : b_dummy, 0, 6);
+                            mtl.set_buf(enc, pair_active ? pair_rows : b_dummy, 0, 7);
                             mtl.disp_tg(enc, MTLSizeMake(k_blks, cur_M, 1), MTLSizeMake(128, 1, 1));
                             membar(mtl, enc);
 
@@ -6792,17 +7167,20 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                             mtl.set_buf(enc, b_moe_sorted_out, 0, 0);
                             mtl.set_buf(enc, L.attn_sink, 0, 1);
                             mtl.set_bytes(enc, &CP, sizeof(CP), 2);
+                            mtl.set_buf(enc, pair_active ? pair_rows : b_dummy, 0, 3);
                             mtl.disp_tg(enc, MTLSizeMake(32, cur_M, 1), MTLSizeMake(32, 1, 1));
                             membar(mtl, enc);
 
                             mtl.set_pso(enc, PSO_csa2_pv_32x64_mma);
                             mtl.set_buf(enc, b_moe_sorted_out, 0, 0);
                             mtl.set_buf(enc, win_buf, 0, 1);
-                            mtl.set_buf(enc, shared_comp_kv, 0, 2);
+                            mtl.set_buf(enc, pair_active ? shared_comp_kv0 : shared_comp_kv, 0, 2);
                             mtl.set_buf(enc, b_idx_topk, 0, 3);
                             mtl.set_buf(enc, freqs, 0, 4);
                             mtl.set_buf(enc, b_attn_o, 0, 5);
                             mtl.set_bytes(enc, &CP, sizeof(CP), 6);
+                            mtl.set_buf(enc, pair_active ? shared_comp_kv1 : b_dummy, 0, 7);
+                            mtl.set_buf(enc, pair_active ? pair_rows : b_dummy, 0, 8);
                             mtl.disp_tg(enc, MTLSizeMake(8, cur_M, 1), MTLSizeMake(128, 1, 1));
                             membar(mtl, enc);
                         }
@@ -6903,7 +7281,60 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
             std::swap(cur_pre, nxt_pre);
         }
 
-        if (!ced_encoder_only && has_mtp && seed_mtp_kv) {
+        const bool pair_seed_any = pair_active && (pair->seed_mtp[0] || pair->seed_mtp[1]);
+        if (!ced_encoder_only && has_mtp && (pair_active ? pair_seed_any : seed_mtp_kv)) {
+            if (pair_active) {
+                // Pack the seeded lanes' main-hidden rows contiguously into
+                // b_sub_out so one mtp_main_proj projection serves both lanes.
+                uint32_t pack_off[2] = {0u, 0u}, ptotal = 0u;
+                for (uint32_t l = 0; l < 2u; ++l) {
+                    pack_off[l] = ptotal;
+                    if (!pair->seed_mtp[l] || lane_arows[l] == 0u) continue;
+                    id<MTLBuffer> srcb = (l == 0u) ? b_main_hidden : spare.hidden;
+                    if (!srcb) continue;
+                    uint32_t elems = lane_arows[l] * 5120u;
+                    mtl.set_pso(enc, PSO_copy_bf16_slice);
+                    mtl.set_buf(enc, srcb, 0, 0);
+                    mtl.set_buf(enc, b_sub_out, size_t(ptotal) * 5120u * 2u, 1);
+                    mtl.set_bytes(enc, &elems, 4, 2);
+                    mtl.disp_th(enc, MTLSizeMake(elems, 1, 1), MTLSizeMake(256, 1, 1));
+                    ptotal += lane_arows[l];
+                }
+                membar(mtl, enc);
+                if (ptotal > 0u) encode_fp8_linear(mtl, enc, b_sub_out, mtp_main_proj, b_x, ptotal);
+                membar(mtl, enc);
+                for (uint32_t l = 0; l < 2u; ++l) {
+                    if (!pair->seed_mtp[l] || lane_arows[l] == 0u) continue;
+                    id<MTLBuffer> dst = (l == 0u) ? b_mtp_main_x : spare.mtp_x;
+                    if (!dst) continue;
+                    const size_t src_off = size_t(pack_off[l]) * 5120u * 2u;
+                    NormParams NP{lane_arows[l], 5120, 1e-20f};
+                    mtl.set_pso(enc, PSO_rmsnorm_bf16);
+                    mtl.set_buf(enc, b_x, src_off, 0); mtl.set_buf(enc, mtp_main_norm, 0, 1);
+                    mtl.set_buf(enc, dst, 0, 2); mtl.set_bytes(enc, &NP, sizeof(NP), 3);
+                    mtl.disp_tg(enc, MTLSizeMake(lane_arows[l], 1, 1), MTLSizeMake(256, 1, 1));
+                }
+                membar(mtl, enc);
+                for (uint32_t l = 0; l < 2u; ++l) {
+                    if (!pair->seed_mtp[l] || lane_arows[l] == 0u) continue;
+                    id<MTLBuffer> src = (l == 0u) ? b_mtp_main_x : spare.mtp_x;
+                    if (!src) continue;
+                    for (int s = 0; s < 3; ++s) {
+                        encode_fp8_linear(mtl, enc, src, mtp_layers[s].wkv, b_kv, lane_arows[l]);
+                        membar(mtl, enc);
+                        uint32_t ws = (lane_arows[l] > 128u) ? (lane_arows[l] - 128u) : 0u;
+                        KvFusedParams KP{lane_arows[l], lane_astart[l], 256, ws, 1e-20f};
+                        mtl.set_pso(enc, PSO_kv_norm_rope_win_write);
+                        mtl.set_buf(enc, b_kv, 0, 0); [enc setBuffer:mtp_layers[s].kv_norm offset:0 atIndex:1];
+                        mtl.set_buf(enc, freqs_swa, 0, 2); mtl.set_buf(enc, b_kv_norm, 0, 3);
+                        id<MTLBuffer> lkv = (l == 0u) ? mtp_kv_caches[s].win_kv : spare.mtp[s].win_kv;
+                        mtl.set_buf(enc, lkv, 0, 4); mtl.set_bytes(enc, &KP, sizeof(KP), 5);
+                        mtl.set_buf(enc, b_dummy, 0, 6); mtl.set_buf(enc, b_dummy, 0, 7);
+                        mtl.disp_tg(enc, MTLSizeMake(lane_arows[l], 1, 1), MTLSizeMake(128, 1, 1));
+                        membar(mtl, enc);
+                    }
+                }
+            } else {
             encode_fp8_linear(mtl, enc, b_main_hidden, mtp_main_proj, b_x, cur_M);
             membar(mtl, enc);
             NormParams NP{cur_M, 5120, 1e-20f};
@@ -6921,8 +7352,10 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                 mtl.set_buf(enc, b_kv, 0, 0); [enc setBuffer:mtp_layers[s].kv_norm offset:0 atIndex:1];
                 mtl.set_buf(enc, freqs_swa, 0, 2); mtl.set_buf(enc, b_kv_norm, 0, 3);
                 [enc setBuffer:mtp_kv_caches[s].win_kv offset:0 atIndex:4]; mtl.set_bytes(enc, &KP, sizeof(KP), 5);
+                mtl.set_buf(enc, b_dummy, 0, 6); mtl.set_buf(enc, b_dummy, 0, 7);
                 mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(128, 1, 1));
                 membar(mtl, enc);
+            }
             }
         }
 
@@ -6937,12 +7370,45 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
         }
 
         // V13: Overlap mtp_main_proj concurrently with bf16_head (and rmsnorm concurrently with reduce_tg_argmax)!
-        bool overlap_mtp_proj = (!ced_encoder_only && has_mtp && !seed_mtp_kv && cur_M <= 12u && cfg.load_lm_head);
+        bool overlap_mtp_proj = (!pair_active && !ced_encoder_only && has_mtp && !seed_mtp_kv && cur_M <= 12u && cfg.load_lm_head);
         mtp_main_x_ready = overlap_mtp_proj;
+        if (pair_active) spare.projected = false;
         failed113=false;
         scoresIndexed=false;
         short113=0;
-        if (!ced_encoder_only && cfg.load_lm_head) {
+        if (!ced_encoder_only && pair_active && cfg.load_lm_head) {
+            // Gather each lane's last active row into two contiguous rows and
+            // run one shared LM head projection + argmax for both lanes.
+            for (uint32_t l = 0; l < 2u; ++l) {
+                if (lane_arows[l] == 0u) continue;
+                const uint32_t src_row = lane_abase[l] + lane_arows[l] - 1u;
+                uint32_t elems = 5120u;
+                mtl.set_pso(enc, PSO_copy_bf16_slice);
+                mtl.set_buf(enc, b_x, size_t(src_row) * 5120u * 2u, 0);
+                mtl.set_buf(enc, b_sub_out, size_t(l) * 5120u * 2u, 1);
+                mtl.set_bytes(enc, &elems, 4, 2);
+                mtl.disp_th(enc, MTLSizeMake(elems, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            membar(mtl, enc);
+            GemmParams P{2u, 129280u, 5120u};
+            static const PsoId hk[13] = {PSO_COUNT, PSO_bf16_head_m1, PSO_bf16_head_m2, PSO_bf16_head_m3, PSO_bf16_head_m4,
+                                         PSO_bf16_head_m5, PSO_bf16_head_m6, PSO_bf16_head_m7, PSO_bf16_head_m8,
+                                         PSO_bf16_head_m9, PSO_bf16_head_m10, PSO_bf16_head_m11, PSO_bf16_head_m12};
+            if(use_head12) {
+                mtl.set_pso(enc,PsoId(PSO_head12_m1_g4+1u));
+                mtl.set_buf(enc,head_main[0],0,4);
+                mtl.set_buf(enc,head_side[0],0,5);
+            } else mtl.set_pso(enc,hk[2]);
+            mtl.set_buf(enc, b_sub_out, 0, 0); mtl.set_buf(enc, head_w, 0, 1);
+            mtl.set_buf(enc, b_logits, 0, 2); mtl.set_bytes(enc, &P, sizeof(P), 3);
+            mtl.disp_tg(enc, MTLSizeMake((129280 + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1));
+            membar(mtl, enc);
+            GemmParams AP{2u, 129280u, 1u};
+            mtl.set_pso(enc, PSO_logits_argmax);
+            mtl.set_buf(enc, b_logits, 0, 0); mtl.set_buf(enc, b_argmax, 0, 1);
+            mtl.set_bytes(enc, &AP, sizeof(AP), 2);
+            mtl.disp_tg(enc, MTLSizeMake(2, 1, 1), MTLSizeMake(256, 1, 1));
+        } else if (!ced_encoder_only && cfg.load_lm_head) {
             uint32_t n_log = (return_all_logits && cur_M <= 12) ? cur_M : 1u;
             size_t x_off = (return_all_logits && cur_M <= 12) ? 0 : size_t(cur_M - 1) * 5120 * 2;
             GemmParams P{n_log, 129280, 5120};
@@ -7103,6 +7569,7 @@ void DS41Engine::flush_mtp(uint32_t count, uint32_t start) {
             mtl.set_buf(enc,b_latent,0,3);
             mtl.set_buf(enc,mtp_kv_caches[s].win_kv,0,4);
             mtl.set_bytes(enc,&KP,sizeof(KP),5);
+            mtl.set_buf(enc,b_dummy,0,6); mtl.set_buf(enc,b_dummy,0,7);
             mtl.disp_tg(enc,MTLSizeMake(count,1,1),MTLSizeMake(128,1,1));
         }
         [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
@@ -7328,6 +7795,7 @@ void DS41Engine::draft_mtp(int32_t last_tok, uint32_t start_pos, uint32_t n_new_
                 mtl.set_buf(enc, b_comp_kv_raw, 0, 0); mtl.set_buf(enc, L.kv_norm, 0, 1);
                 mtl.set_buf(enc, freqs_swa, 0, 2); mtl.set_buf(enc, b_latent, 0, 3);
                 mtl.set_buf(enc, C.win_kv, 0, 4); mtl.set_bytes(enc, &KP, sizeof(KP), 5);
+                mtl.set_buf(enc, b_dummy, 0, 6); mtl.set_buf(enc, b_dummy, 0, 7);
                 mtl.disp_tg(enc, MTLSizeMake(n_new_mh, 1, 1), MTLSizeMake(128, 1, 1));
             }
             membar(mtl, enc);
@@ -8544,10 +9012,11 @@ void DS41Engine::kv_disk_drain(double budget_s) {
 
 PrefillBlockers DS41Engine::prefill_pair_blockers() const {
     PrefillBlockers b;
-    b.supported = false;
+    b.supported = true;
     b.reason =
-        "row-packed prefill blocked by single-lane KV/attention/indexer kernels; "
-        "falling back to solo prefill per lane (see docs/batch-prefill.md)";
+        "row-packed prefill enabled for eligible text pairs; serial fallback for "
+        "count<=12, count>4095, mixed/mismatched CED or run_hash, missing spare lane, "
+        "or disabled batch_prefill (see docs/batch-prefill.md)";
     return b;
 }
 
@@ -8555,8 +9024,6 @@ PrefillPairOutcome DS41Engine::forward_prefill_pair(const PrefillPairRequest& fi
                                                     const PrefillPairRequest& second) {
     @autoreleasepool {
         PrefillPairOutcome out;
-        const PrefillBlockers blockers = prefill_pair_blockers();
-        out.blocker = blockers.reason;
         out.row_packed = false;
         if ((first.lane != 0 && first.lane != 1) || (second.lane != 0 && second.lane != 1) ||
             first.lane == second.lane || !first.tokens || !second.tokens ||
@@ -8571,10 +9038,100 @@ PrefillPairOutcome DS41Engine::forward_prefill_pair(const PrefillPairRequest& fi
             out.blocker = "invalid prefill pair request";
             return out;
         }
+        const PrefillPairEligibility elig = prefill_row_packed_eligible(
+            first, second, cfg.max_chunk, cfg.max_seq_len);
         const auto t0 = std::chrono::steady_clock::now();
         const uint32_t origin = current_lane_id;
+        const PrefillPairRequest* rp[2] = {nullptr, nullptr};
+        rp[0] = (first.lane == int32_t(origin)) ? &first : &second;
+        rp[1] = (rp[0] == &first) ? &second : &first;
+        const int arg_of_primary = (rp[0] == &first) ? 0 : 1;
+        const int arg_of_spare = 1 - arg_of_primary;
+
+        auto eff_ced_of = [&](const PrefillPairRequest& r) -> uint32_t {
+            if (!(cfg.ced_prefill && cfg.num_layers > 20)) return 0u;
+            if (r.ced_mode < 0) return (r.start_pos == 0 && r.count > 128u) ? 2u : 0u;
+            return uint32_t(r.ced_mode);
+        };
+        const char* fallback = elig.fallback;
+        if (elig.row_packed) {
+            const uint32_t e0 = eff_ced_of(*rp[0]), e1 = eff_ced_of(*rp[1]);
+            if (e0 != e1) fallback = "requests resolve to different effective CED modes";
+            else if (spare.disabled || spare.kv.empty() || spare.kv.size() != kv_caches.size())
+                fallback = "spare lane KV state is not resident";
+            else if (has_mtp && (spare.mtp.size() != mtp_kv_caches.size() || !spare.hidden || !spare.mtp_x))
+                fallback = "spare lane MTP state is not resident";
+            else if (!b_pair_desc[0] || !b_pair_desc[1] || !b_pair_desc[2]) {
+                const size_t bytes = size_t(cfg.max_chunk) * sizeof(PrefillRowDesc);
+                const_cast<DS41Engine*>(this)->b_pair_desc[0] = mtl.alloc_shared(bytes);
+                const_cast<DS41Engine*>(this)->b_pair_desc[1] = mtl.alloc_shared(bytes);
+                const_cast<DS41Engine*>(this)->b_pair_desc[2] = mtl.alloc_shared(bytes);
+            }
+        }
+        if (elig.row_packed && !fallback) {
+            PrefillPairRun run;
+            run.active = true;
+            run.eff_ced = eff_ced_of(*rp[0]);
+            for (uint32_t l = 0; l < 2u; ++l) {
+                run.lane_rows[l] = rp[l]->count;
+                run.lane_start[l] = rp[l]->start_pos;
+                run.lane_tokens[l] = rp[l]->tokens;
+                run.seed_mtp[l] = rp[l]->seed_mtp;
+            }
+            const uint32_t plan_rows[2] = {rp[0]->count, rp[1]->count};
+            const uint32_t plan_start[2] = {rp[0]->start_pos, rp[1]->start_pos};
+            PrefillPairPlan plan;
+            plan.fill(static_cast<PrefillRowDesc*>([b_pair_desc[0] contents]),
+                      static_cast<PrefillRowDesc*>([b_pair_desc[1] contents]),
+                      static_cast<PrefillRowDesc*>([b_pair_desc[2] contents]),
+                      plan_rows, plan_start, run.eff_ced);
+            for (uint32_t l = 0; l < 2u; ++l) {
+                run.rows_tail[l] = plan.rows_tail[l];
+                run.start_tail[l] = plan.start_tail[l];
+            }
+            run.desc_full = b_pair_desc[0];
+            run.desc_tail = b_pair_desc[1];
+            run.desc_comp = b_pair_desc[2];
+
+            std::vector<int32_t> combined;
+            combined.reserve(size_t(run.lane_rows[0]) + run.lane_rows[1]);
+            combined.insert(combined.end(), rp[0]->tokens, rp[0]->tokens + rp[0]->count);
+            combined.insert(combined.end(), rp[1]->tokens, rp[1]->tokens + rp[1]->count);
+            auto update_live = [](std::vector<int32_t>& live, const int32_t* toks,
+                                  uint32_t count, uint32_t start) {
+                if (live.size() < size_t(start) + count) live.resize(size_t(start) + count, 0);
+                std::memcpy(live.data() + start, toks, size_t(count) * sizeof(int32_t));
+                if (live.size() > size_t(start) + count) live.resize(size_t(start) + count);
+            };
+            update_live(live_tokens, rp[0]->tokens, rp[0]->count, rp[0]->start_pos);
+            update_live(spare.live, rp[1]->tokens, rp[1]->count, rp[1]->start_pos);
+
+            radius113 = 0.f;
+            const int32_t ret = forward(combined.data(), uint32_t(combined.size()),
+                                        rp[0]->start_pos, false, false, nullptr, false,
+                                        int32_t(run.eff_ced), nullptr, 0, 0, 0, 1, {}, &run);
+            bool ok = ret >= 0;
+            int32_t next0 = 0, next1 = 0;
+            if (ok && run.eff_ced != 1u && cfg.load_lm_head) {
+                const int32_t* am = static_cast<const int32_t*>([b_argmax contents]);
+                next0 = am[0];
+                next1 = am[1];
+            }
+            if (ret < 0) failed113 = true;
+            out.ok[arg_of_primary] = ok;
+            out.ok[arg_of_spare] = ok;
+            out.next_tok[arg_of_primary] = ok ? next0 : -1;
+            out.next_tok[arg_of_spare] = ok ? next1 : -1;
+            out.row_packed = true;
+            out.blocker = nullptr;
+            out.gpu_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - t0).count();
+            return out;
+        }
+
+        out.blocker = fallback ? fallback : "row-packed prefill unavailable";
+        // Exact serial fallback: each lane's own solo forward on its own state.
         const PrefillPairRequest* reqs[2] = {&first, &second};
-        // Run in lane order so the serial fallback matches the solo schedule.
         if (reqs[0]->lane > reqs[1]->lane) std::swap(reqs[0], reqs[1]);
         bool any_fail = false;
         for (int k = 0; k < 2; ++k) {
@@ -8750,11 +9307,13 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
 
             if (has_mtp && (i >= cfg.num_layers-3)) {
                 uint32_t slot = uint32_t(i - (cfg.num_layers-3));
-                NormParams NP{cur_M, 5120, 0.0f};
-                mtl.set_pso(enc, PSO_collect_hc_mean);
-                mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, b_main_hidden, 0, 1);
-                mtl.set_bytes(enc, &NP, sizeof(NP), 2); mtl.set_bytes(enc, &slot, 4, 3);
-                mtl.disp_th(enc, MTLSizeMake(5120, cur_M, 1), MTLSizeMake(256, 1, 1));
+                {
+                    NormParams NP{cur_M, 5120, 0.0f};
+                    mtl.set_pso(enc, PSO_collect_hc_mean);
+                    mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, b_main_hidden, 0, 1);
+                    mtl.set_bytes(enc, &NP, sizeof(NP), 2); mtl.set_bytes(enc, &slot, 4, 3);
+                    mtl.disp_th(enc, MTLSizeMake(5120, cur_M, 1), MTLSizeMake(256, 1, 1));
+                }
             }
             constexpr bool hit234=false, layer20_ced_precomputed=false;
             if (!pre_already_ready) {
@@ -8807,6 +9366,7 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
             uint32_t kv_src_slot = (i == 2) ? 0u : ((i == 8) ? 1u : ((i == 14) ? 2u : 3u));
             if (L.compress_ratio > 0) {
                 ratio = (uint32_t)L.compress_ratio;
+                {
                 end_pos = cur_start_pos + cur_eff_trunk;
                 comp_len = end_pos / ratio;
                 comp_start = cur_start_pos / ratio;
@@ -8831,6 +9391,7 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                     else { shared_topk_len = std::min(512u, comp_len); do_idx_src = true; }
                 }
                 topk_comp = shared_topk_len;
+                }
             }
 
             // WAVE 2 (CONCURRENT): hc_attn_dots + wq_a + wkv + comp_wkv/wgate + idx_weights_proj (+ ring copy if multi-tok start_pos>0)!
@@ -8865,6 +9426,7 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                 mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
             }
             auto write_window=[&](){
+
                 uint32_t w_start = (cur_M > 128) ? (cur_M - 128) : 0;
                 KvFusedParams KP{cur_M, cur_start_pos, 256, w_start, 1e-20f, tree_trunk, leaf_depth};
                 mtl.set_pso(enc,direct_norm?PSO_kv163_3:PSO_kv_norm_rope_win_write);
@@ -8872,11 +9434,14 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                 mtl.set_buf(enc, freqs, 0, 2);
                 mtl.set_buf(enc, (need_win_concat ? b_win_concat : b_kv_norm), (need_win_concat ? size_t(old_cnt) * 512 * 2 : 0), 3);
                 mtl.set_buf(enc, C.win_kv, 0, 4); mtl.set_bytes(enc, &KP, sizeof(KP), 5);
+                mtl.set_buf(enc, b_dummy, 0, 6);
+                mtl.set_buf(enc, b_dummy, 0, 7);
                 mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(128, 1, 1));
             };
             if(!direct_norm)write_window();
             if (do_kv_src) {
                 if (ratio == 2) {
+                    {
                     if (return_all_logits && cur_M <= 12 && (i == 2 || i == 8 || i == 14)) {
                         int rs = (i == 2) ? 0 : ((i == 8) ? 1 : 2);
                         mtl.set_pso(enc, PSO_save_r2_verify_snap);
@@ -8892,6 +9457,8 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                         mtl.set_buf(enc, C.comp_kv_st, 0, 2); mtl.set_buf(enc, C.comp_sc_st, 0, 3);
                         mtl.set_buf(enc, L.comp_norm, 0, 4); mtl.set_buf(enc, b_latent, 0, 5);
                         mtl.set_bytes(enc, &CP, sizeof(CP), 6);
+                        mtl.set_buf(enc, C.comp_kv_st, 0, 7); mtl.set_buf(enc, C.comp_sc_st, 0, 8);
+                        mtl.set_buf(enc, b_dummy, 0, 9);
                         mtl.disp_tg(enc, MTLSizeMake(n_new_comp, 1, 1), MTLSizeMake(512, 1, 1));
                     }
                     if (do_tree_alt_comp) {
@@ -8910,6 +9477,7 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                         mtl.set_buf(enc, C.comp_kv_st, 0, 2); mtl.set_buf(enc, C.comp_sc_st, 0, 3);
                         mtl.set_bytes(enc, &last_idx, 4, 4);
                         mtl.disp_th(enc, MTLSizeMake(512, 1, 1), MTLSizeMake(256, 1, 1));
+                    }
                     }
                 } else {
                     NormParams NP{cur_M, 512, 1e-20f};
@@ -8966,25 +9534,29 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
             // WAVE 5: SKIPPED COMPLETELY on normal decode layers when wqb_fused_rope == true!
             if (!wqb_fused_rope || (do_kv_src && (n_new_comp > 0 || do_tree_alt_comp)) || do_idx_src) {
                 if (!wqb_fused_rope) {
-                    RopeParams RP{cur_M, 64, 512, 64, cur_start_pos, 0, 1, tree_trunk, leaf_depth};
-                    mtl.set_pso(enc, PSO_rope_apply);
-                    mtl.set_buf(enc, b_q, 0, 0); mtl.set_buf(enc, freqs, 0, 1);
-                    mtl.set_bytes(enc, &RP, sizeof(RP), 2);
-                    mtl.disp_th(enc, MTLSizeMake(32, 64, cur_M), MTLSizeMake(32, 4, 1));
+                    {
+                        RopeParams RP{cur_M, 64, 512, 64, cur_start_pos, 0, 1, tree_trunk, leaf_depth};
+                        mtl.set_pso(enc, PSO_rope_apply);
+                        mtl.set_buf(enc, b_q, 0, 0); mtl.set_buf(enc, freqs, 0, 1);
+                        mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                        mtl.disp_th(enc, MTLSizeMake(32, 64, cur_M), MTLSizeMake(32, 4, 1));
+                    }
                 }
                 if (do_kv_src && n_new_comp > 0) {
-                    NormParams NP{n_new_comp, 128, 1e-20f};
-                    mtl.set_pso(enc, PSO_rmsnorm_bf16);
-                    mtl.set_buf(enc, b_comp_gate_raw, 0, 0); mtl.set_buf(enc, L.idx_k_norm, 0, 1);
-                    mtl.set_buf(enc, C.idx_k, size_t(comp_start) * 128 * 2, 2);
-                    mtl.set_bytes(enc, &NP, sizeof(NP), 3);
-                    mtl.disp_tg(enc, MTLSizeMake(n_new_comp, 1, 1), MTLSizeMake(128, 1, 1));
+                    {
+                        NormParams NP{n_new_comp, 128, 1e-20f};
+                        mtl.set_pso(enc, PSO_rmsnorm_bf16);
+                        mtl.set_buf(enc, b_comp_gate_raw, 0, 0); mtl.set_buf(enc, L.idx_k_norm, 0, 1);
+                        mtl.set_buf(enc, C.idx_k, size_t(comp_start) * 128 * 2, 2);
+                        mtl.set_bytes(enc, &NP, sizeof(NP), 3);
+                        mtl.disp_tg(enc, MTLSizeMake(n_new_comp, 1, 1), MTLSizeMake(128, 1, 1));
 
-                    RopeParams RP{n_new_comp, 1, 512, 64, comp_start * ratio, 0, ratio};
-                    mtl.set_pso(enc, PSO_rope_apply);
-                    mtl.set_buf(enc, b_latent, 0, 0); mtl.set_buf(enc, freqs_comp, 0, 1);
-                    mtl.set_bytes(enc, &RP, sizeof(RP), 2);
-                    mtl.disp_th(enc, MTLSizeMake(32, 1, n_new_comp), MTLSizeMake(32, 1, 1));
+                        RopeParams RP{n_new_comp, 1, 512, 64, comp_start * ratio, 0, ratio};
+                        mtl.set_pso(enc, PSO_rope_apply);
+                        mtl.set_buf(enc, b_latent, 0, 0); mtl.set_buf(enc, freqs_comp, 0, 1);
+                        mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                        mtl.disp_th(enc, MTLSizeMake(32, 1, n_new_comp), MTLSizeMake(32, 1, 1));
+                    }
                 }
                 if (do_kv_src && do_tree_alt_comp) {
                     NormParams NP{n_alt, 128, 1e-20f};
@@ -9003,29 +9575,33 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                     mtl.disp_th(enc, MTLSizeMake(32, 1, n_alt), MTLSizeMake(32, 1, 1));
                 }
                 if (do_idx_src) {
-                    RopeParams RP{cur_M, 32, 128, 64, cur_start_pos, 0, 1, tree_trunk, leaf_depth};
-                    mtl.set_pso(enc, PSO_rope_apply);
-                    mtl.set_buf(enc, b_idx_q, 0, 0); mtl.set_buf(enc, freqs_comp, 0, 1);
-                    mtl.set_bytes(enc, &RP, sizeof(RP), 2);
-                    mtl.disp_th(enc, MTLSizeMake(32, 32, cur_M), MTLSizeMake(32, 4, 1));
+                    {
+                        RopeParams RP{cur_M, 32, 128, 64, cur_start_pos, 0, 1, tree_trunk, leaf_depth};
+                        mtl.set_pso(enc, PSO_rope_apply);
+                        mtl.set_buf(enc, b_idx_q, 0, 0); mtl.set_buf(enc, freqs_comp, 0, 1);
+                        mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                        mtl.disp_th(enc, MTLSizeMake(32, 32, cur_M), MTLSizeMake(32, 4, 1));
+                    }
                 }
                 membar(mtl, enc);
             }
 
             if (do_kv_src && (n_new_comp > 0 || do_tree_alt_comp)) {
                 if (n_new_comp > 0) {
-                    RopeParams RP{n_new_comp, 1, 128, 64, comp_start * ratio, 0, ratio};
-                    mtl.set_pso(enc, PSO_rope_apply);
-                    mtl.set_buf(enc, C.idx_k, size_t(comp_start) * 128 * 2, 0);
-                    mtl.set_buf(enc, freqs_comp, 0, 1);
-                    mtl.set_bytes(enc, &RP, sizeof(RP), 2);
-                    mtl.disp_th(enc, MTLSizeMake(32, 1, n_new_comp), MTLSizeMake(32, 1, 1));
+                    {
+                        RopeParams RP{n_new_comp, 1, 128, 64, comp_start * ratio, 0, ratio};
+                        mtl.set_pso(enc, PSO_rope_apply);
+                        mtl.set_buf(enc, C.idx_k, size_t(comp_start) * 128 * 2, 0);
+                        mtl.set_buf(enc, freqs_comp, 0, 1);
+                        mtl.set_bytes(enc, &RP, sizeof(RP), 2);
+                        mtl.disp_th(enc, MTLSizeMake(32, 1, n_new_comp), MTLSizeMake(32, 1, 1));
 
-                    AttnParams CP_W{n_new_comp, 1, 512, cfg.max_seq_len, 0, 0, comp_start, 0, 0, 0.0f};
-                    mtl.set_pso(enc, PSO_window_kv_write);
-                    mtl.set_buf(enc, b_latent, 0, 0); mtl.set_buf(enc, C.comp_kv, 0, 1);
-                    mtl.set_bytes(enc, &CP_W, sizeof(CP_W), 2);
-                    mtl.disp_th(enc, MTLSizeMake(512, n_new_comp, 1), MTLSizeMake(128, 1, 1));
+                        AttnParams CP_W{n_new_comp, 1, 512, cfg.max_seq_len, 0, 0, comp_start, 0, 0, 0.0f};
+                        mtl.set_pso(enc, PSO_window_kv_write);
+                        mtl.set_buf(enc, b_latent, 0, 0); mtl.set_buf(enc, C.comp_kv, 0, 1);
+                        mtl.set_bytes(enc, &CP_W, sizeof(CP_W), 2);
+                        mtl.disp_th(enc, MTLSizeMake(512, n_new_comp, 1), MTLSizeMake(128, 1, 1));
+                    }
                 }
                 if (do_tree_alt_comp) {
                     RopeParams RP{n_alt, 1, 128, 64, shared_alt_comp_pos * ratio, 0, 0};
@@ -9048,6 +9624,7 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
             if (do_idx_src) {
                 IndexerParams IP{cur_M, 32, 128, comp_len, ratio, shared_topk_len, cur_start_pos, 0,
                                  uint32_t(is_prefill), 0, 0, 2048, 8, 1.0f / 64.0f, tree_trunk, leaf_depth, shared_alt_comp_pos};
+
                 if (comp_len > shared_topk_len) {
                     if (cur_M <= 5u && comp_len >= 4096u) {
                         mtl.set_pso(enc, PSO_indexer_scores_mpp_v15);
@@ -9058,20 +9635,26 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                         mtl.disp_tg(enc, MTLSizeMake((comp_len + 63) / 64, 1, 1), MTLSizeMake(128, 1, 1));
                     } else {
                         mtl.set_pso(enc, PSO_indexer_scores_mma);
-                        mtl.set_buf(enc, b_idx_q, 0, 0); mtl.set_buf(enc, shared_idx_k, 0, 1);
+                        mtl.set_buf(enc, b_idx_q, 0, 0);
+                        mtl.set_buf(enc, shared_idx_k, 0, 1);
                         mtl.set_buf(enc,b_idx_w,base*32*2,2); mtl.set_buf(enc, b_idx_scores, 0, 3);
                         mtl.set_bytes(enc, &IP, sizeof(IP), 4);
                         mtl.set_buf(enc, b_tree_idx_k, shared_alt_idx_off, 5);
+                        mtl.set_buf(enc, b_dummy, 0, 6);
+                        mtl.set_buf(enc, b_dummy, 0, 7);
                         mtl.disp_tg(enc, MTLSizeMake((comp_len + 63) / 64, cur_M, 1), MTLSizeMake(128, 1, 1));
                     }
                     if(overlap_query)project_query();
                     membar(mtl, enc);
                 }
                 const bool wide_selection=cur_M<=12u && comp_len>shared_topk_len;
+                {
                 mtl.set_pso(enc,wide_selection?PSO_idx93_1024_11_1_1_0:PSO_exact_index_select);
                 mtl.set_buf(enc, b_idx_scores, 0, 0); mtl.set_buf(enc, b_idx_topk, 0, 1);
                 mtl.set_bytes(enc, &IP, sizeof(IP), 2);
+                mtl.set_buf(enc, b_dummy, 0, 3);
                 mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(wide_selection?1024u:256u, 1, 1));
+                }
                 membar(mtl, enc);
             }
 
@@ -9081,8 +9664,8 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
             // WAVE 6: CSA2 Attention WITH FUSED INVERSE-ROPE (8-SG Split-K for M<=8, 32x64 MMA for M>=16!)
             {
                 bool use_linear_win = (!direct_ring && cur_M > 1u);
-                uint32_t win_base = need_win_concat ? old_start : (use_linear_win ? cur_start_pos : 0u);
-                id<MTLBuffer> win_buf = need_win_concat ? b_win_concat : (use_linear_win ? b_kv_norm : C.win_kv);
+                uint32_t win_base = (need_win_concat ? old_start : (use_linear_win ? cur_start_pos : 0u));
+                id<MTLBuffer> win_buf = (need_win_concat ? b_win_concat : (use_linear_win ? b_kv_norm : C.win_kv));
                 // A row's numerical reduction order is set by its position.
                 // If the batch straddles the changeover, retain the sparse
                 // result for every early row including branches of the tree.
@@ -9153,6 +9736,7 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                     AttnParams AP{cur_M, 64, 512, 128, comp_len, topk_comp, cur_start_pos, uint32_t(use_linear_win), win_base, 1.0f / std::sqrt(512.0f), tree_trunk, leaf_depth, shared_alt_comp_pos};
                     if(use_tiles)AP.stop_at=boundary;
                     if(direct102)AP.win_base_pos=ratio;
+
                     const bool short44=direct_ring && topk_comp==0u && cur_M<=12u;
                     const bool full44=short44 && cur_start_pos>=127u;
                     if(direct102)mtl.set_pso(enc,cur_start_pos>=127u?PSO_partial100_2_2_1_0_0:PSO_partial100_4_0_0_0_0);
@@ -9166,6 +9750,8 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                     mtl.set_buf(enc,b_attn_o,base*64*512*2,6);
                     mtl.set_bytes(enc, &AP, sizeof(AP), 7);
                     mtl.set_buf(enc, b_tree_comp_kv, shared_alt_comp_off, 8);
+                    mtl.set_buf(enc, b_dummy, 0, 9);
+                    mtl.set_buf(enc, b_dummy, 0, 10);
                     mtl.disp_tg(enc, MTLSizeMake(64, cur_M, 1), MTLSizeMake(256, 1, 1));
                     membar(mtl, enc);
                 } else {
@@ -9174,6 +9760,7 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                     bool use_csa2_v13 = (size_t(cfg.max_seq_len) * 4u >= size_t(64u) * stride_k * 2u);
                     if (use_csa2_v13) {
                         Csa2MmaParams CP{cur_M, 64, 512, 128, comp_len, topk_comp, cur_start_pos, uint32_t(use_linear_win), 0u, stride_k, win_base, 1.0f / std::sqrt(512.0f)};
+
                         mtl.set_pso(enc, PSO_csa2_qk_64x64_mpp_v13);
                         mtl.set_buf(enc, b_q, 0, 0);
                         mtl.set_buf(enc, win_buf, 0, 1);
@@ -9181,6 +9768,8 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                         mtl.set_buf(enc, b_idx_topk, 0, 3);
                         mtl.set_buf(enc, b_idx_scores, 0, 4);
                         mtl.set_bytes(enc, &CP, sizeof(CP), 5);
+                        mtl.set_buf(enc, b_dummy, 0, 6);
+                        mtl.set_buf(enc, b_dummy, 0, 7);
                         mtl.disp_tg(enc, MTLSizeMake(k_blks, cur_M, 1), MTLSizeMake(128, 1, 1));
                         membar(mtl, enc);
 
@@ -9188,6 +9777,7 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                         mtl.set_buf(enc, b_idx_scores, 0, 0);
                         mtl.set_buf(enc, L.attn_sink, 0, 1);
                         mtl.set_bytes(enc, &CP, sizeof(CP), 2);
+                        mtl.set_buf(enc, b_dummy, 0, 3);
                         mtl.disp_tg(enc, MTLSizeMake(64, cur_M, 1), MTLSizeMake(32, 1, 1));
                         membar(mtl, enc);
 
@@ -9199,11 +9789,14 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                         mtl.set_buf(enc, freqs, 0, 4);
                         mtl.set_buf(enc,b_attn_o,base*64*512*2,5);
                         mtl.set_bytes(enc, &CP, sizeof(CP), 6);
+                        mtl.set_buf(enc, b_dummy, 0, 7);
+                        mtl.set_buf(enc, b_dummy, 0, 8);
                         mtl.disp_tg(enc, MTLSizeMake(8, cur_M, 1), MTLSizeMake(128, 1, 1));
                         membar(mtl, enc);
                     } else {
                         for (uint32_t hh = 0; hh < 64; hh += 32) {
                             Csa2MmaParams CP{cur_M, 64, 512, 128, comp_len, topk_comp, cur_start_pos, uint32_t(use_linear_win), hh, stride_k, win_base, 1.0f / std::sqrt(512.0f)};
+
                             mtl.set_pso(enc, PSO_csa2_qk_32x64_mma);
                             mtl.set_buf(enc, b_q, 0, 0);
                             mtl.set_buf(enc, win_buf, 0, 1);
@@ -9211,6 +9804,8 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                             mtl.set_buf(enc, b_idx_topk, 0, 3);
                             mtl.set_buf(enc, b_moe_sorted_out, 0, 4);
                             mtl.set_bytes(enc, &CP, sizeof(CP), 5);
+                            mtl.set_buf(enc, b_dummy, 0, 6);
+                            mtl.set_buf(enc, b_dummy, 0, 7);
                             mtl.disp_tg(enc, MTLSizeMake(k_blks, cur_M, 1), MTLSizeMake(128, 1, 1));
                             membar(mtl, enc);
 
@@ -9218,6 +9813,7 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                             mtl.set_buf(enc, b_moe_sorted_out, 0, 0);
                             mtl.set_buf(enc, L.attn_sink, 0, 1);
                             mtl.set_bytes(enc, &CP, sizeof(CP), 2);
+                            mtl.set_buf(enc, b_dummy, 0, 3);
                             mtl.disp_tg(enc, MTLSizeMake(32, cur_M, 1), MTLSizeMake(32, 1, 1));
                             membar(mtl, enc);
 
@@ -9229,6 +9825,8 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                             mtl.set_buf(enc, freqs, 0, 4);
                             mtl.set_buf(enc,b_attn_o,base*64*512*2,5);
                             mtl.set_bytes(enc, &CP, sizeof(CP), 6);
+                            mtl.set_buf(enc, b_dummy, 0, 7);
+                            mtl.set_buf(enc, b_dummy, 0, 8);
                             mtl.disp_tg(enc, MTLSizeMake(8, cur_M, 1), MTLSizeMake(128, 1, 1));
                             membar(mtl, enc);
                         }
@@ -9331,7 +9929,8 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
             std::swap(cur_pre, nxt_pre);
         }
 
-        if (!ced_encoder_only && has_mtp && seed_mtp_kv) {
+        if (!ced_encoder_only && has_mtp && (seed_mtp_kv)) {
+            {
             encode_fp8_linear(mtl, enc, b_main_hidden, mtp_main_proj, b_x, cur_M);
             membar(mtl, enc);
             NormParams NP{cur_M, 5120, 1e-20f};
@@ -9349,8 +9948,10 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
                 mtl.set_buf(enc, b_kv, 0, 0); [enc setBuffer:mtp_layers[s].kv_norm offset:0 atIndex:1];
                 mtl.set_buf(enc, freqs_swa, 0, 2); mtl.set_buf(enc, b_kv_norm, 0, 3);
                 [enc setBuffer:mtp_kv_caches[s].win_kv offset:0 atIndex:4]; mtl.set_bytes(enc, &KP, sizeof(KP), 5);
+                mtl.set_buf(enc, b_dummy, 0, 6); mtl.set_buf(enc, b_dummy, 0, 7);
                 mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(128, 1, 1));
                 membar(mtl, enc);
+            }
             }
         }
 
@@ -9370,7 +9971,7 @@ int32_t DS41Engine::paired(const int32_t* token_ids, uint32_t M, uint32_t start_
         failed113=false;
         scoresIndexed=false;
         short113=0;
-        if (!ced_encoder_only && cfg.load_lm_head) {
+if (!ced_encoder_only && cfg.load_lm_head) {
             uint32_t n_log = (return_all_logits && cur_M <= 12) ? cur_M : 1u;
             size_t x_off = (return_all_logits && cur_M <= 12) ? 0 : size_t(cur_M - 1) * 5120 * 2;
             GemmParams P{n_log, 129280, 5120};

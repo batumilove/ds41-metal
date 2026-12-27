@@ -3280,7 +3280,7 @@ int main(int argc, char** argv) {
                             "  --no-mtp               Disable DSpark MTP speculative decoding\n"
                             "  --dual-decode          Enable exact two-stream target verification and compatible request pairing\n"
                             "  --batch-decode <N>     M1 continuous decode lanes: 2 enables B=2 resident lanes, <=1 disables (default 0)\n"
-                            "  --batch-prefill <N>    M1 prefill pairing: 2 pairs resident lanes' prefill chunks; kernels fall back to solo per lane (default 0)\n"
+                            "  --batch-prefill <N>    M1 prefill pairing: 2 pairs resident lanes' eligible text chunks in one row-packed forward, other shapes fall back to solo per lane (default 0)\n"
                             "  --no-prefill-yield      Disable time sharing of text prefill and decode\n"
                             "  --no-ced               Disable CED prefill skip\n"
                             "  --bench                Run built-in benchmark mode\n");

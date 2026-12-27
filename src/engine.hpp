@@ -417,15 +417,31 @@ struct EngineConfig {
     bool dual_decode = false;
     // M1 B=2 continuous decode lanes. 0/1 keep the serial/legacy paths.
     uint32_t batch_decode = 0;
-    // M1 B=2 prefill pairing. 2 enables the resident lane prefill coordinator;
-    // this build leaves row-packed attention/indexer/KV kernels serial and
-    // falls back to solo forwards per lane.
+    // M1 B=2 prefill pairing. 2 enables the resident lane prefill coordinator
+    // and the row-packed per-row-lane forward for eligible text pairs; other
+    // shapes keep the exact solo-forward fallback.
     uint32_t batch_prefill = 0;
     bool lane_mode() const { return batch_decode >= 2u || batch_prefill >= 2u; }
     uint32_t max_chunk = 8192;
     std::vector<int32_t> shortlist_ids;
 };
 
+
+// Per-call row-packed pair state prepared by forward_prefill_pair().
+// lane index 0 = primary (current lane buffers: kv_caches, live_tokens,
+// engram.seq_cache, b_main_hidden/b_mtp_main_x); 1 = spare lane buffers
+// (spare.kv, spare.live, spare.seq, spare.hidden/spare.mtp_x).
+struct PrefillPairRun {
+    bool active = false;
+    uint32_t lane_rows[2] = {0, 0};    // full chunk rows per lane
+    uint32_t lane_start[2] = {0, 0};   // full chunk start position per lane
+    uint32_t rows_tail[2] = {0, 0};    // active rows for layers >= 20 after CED
+    uint32_t start_tail[2] = {0, 0};   // active start for layers >= 20 after CED
+    uint32_t eff_ced = 0;              // 0 none, 1 encoder only, 2 tail128
+    bool seed_mtp[2] = {false, false};
+    const int32_t* lane_tokens[2] = {nullptr, nullptr};
+    id<MTLBuffer> desc_full = nil, desc_tail = nil, desc_comp = nil;
+};
 
 struct DS41Engine {
     bool prime234(const LayerWeights&,id<MTLBuffer>,unsigned,id<MTLBuffer>,id<MTLBuffer>);
@@ -556,6 +572,7 @@ struct DS41Engine {
                                             const PrefillPairRequest& second);
 
     // Reusable scratchpads (zero runtime allocations!)
+    id<MTLBuffer> b_pair_desc[3] = {nil, nil, nil};
     id<MTLBuffer> b_tok_ids = nil;
     id<MTLBuffer> b_h = nil, b_h_tmp = nil;
     id<MTLBuffer> b_pre = nil, b_pre_next = nil;
@@ -679,7 +696,11 @@ struct DS41Engine {
                     const std::vector<EncodedImageSpan>* image_spans = nullptr,
                     uint32_t prefetch_start = 0, uint32_t prefetch_M = 0,
                     uint32_t trunk_len = 0, uint32_t leaf_depth = 1,
-                    const std::function<bool()>& encoder_checkpoint = {});
+                    const std::function<bool()>& encoder_checkpoint = {},
+                    const PrefillPairRun* pair = nullptr);
+    void engram_fetch_pair_signal(uint32_t layer_slot, const PrefillPairRun& pair,
+                                  uint16_t* dst, id<MTLSharedEvent> ev, uint64_t ev_val,
+                                  std::chrono::steady_clock::time_point dispatched);
 
     // Run 3-layer DSpark MTP draft from last accepted token + main_hidden slot -> outputs B_draft token IDs (+ optional top-2 alt0/alt1 for V15 tree speculation).
     void flush_mtp(uint32_t count, uint32_t start);

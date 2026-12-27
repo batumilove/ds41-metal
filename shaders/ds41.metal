@@ -166,19 +166,36 @@ struct HcParams { uint M; uint D; uint hc; uint sinkhorn_iters; float norm_eps; 
 struct RopeParams { uint M; uint H; uint D; uint rope_dim; uint start_pos; uint inverse; uint stride_pos; uint trunk_len; uint leaf_depth; };
 struct MoeGateParams { uint M; uint E; uint K; uint topk; float route_scale; uint wide_w2; };
 struct MoeParams { uint M; uint N; uint K; uint topk; uint num_pairs; float swiglu_limit; };
+// Per-row lane descriptor for packed two-lane prefill (--batch-prefill 2).
+// Rows of each lane stay contiguous. lane 0 = primary (current lane buffers),
+// lane 1 = spare lane buffers. Layer-independent; per-layer comp_len/topk are
+// derived from lane_start+lane_rows and the layer ratio.
+struct RowDesc {
+    uint lane;          // 0 primary / 1 spare
+    uint pos;           // absolute sequence position of this row
+    uint r;             // row index within this lane's active block
+    uint lane_rows;     // active rows for this lane
+    uint lane_start;    // first active position for this lane
+    uint win_buf_base;  // row base in the unified window buffer
+    uint win_start_pos; // first position stored at win_buf_base
+    uint kv_out_row;    // window-buffer row for this row's normalized K
+    uint ring_write;    // 1 if this row writes the lane's window ring
+};
 struct AttnParams {
     uint M; uint H; uint D; uint win_size; uint comp_len; uint topk_comp;
     uint start_pos; uint is_prefill; uint win_base_pos; float scale;
     uint trunk_len; uint leaf_depth; uint alt_comp_pos; uint stop_at;
+    uint use_rows; uint ratio; uint topk_stride;
 };
 struct EngramParams { uint M; uint D; uint hc; float eps; float clamp_val; };
-struct CompR2Params { uint M; uint D; uint start_pos; float eps; };
+struct CompR2Params { uint M; uint D; uint start_pos; float eps; uint use_rows; };
 struct IndexerParams {
     uint M; uint H; uint D; uint comp_len; uint ratio; uint topk;
     uint start_pos; uint offset; uint is_prefill; uint use_cand;
     uint is_cand_src; uint cand_topk_blocks; uint cand_block_size;
     float weight_scale;
     uint trunk_len; uint leaf_depth; uint alt_comp_pos;
+    uint use_rows; uint score_stride; uint topk_stride;
 };
 
 // ============================================================================
@@ -839,6 +856,9 @@ kernel void compressor_r2_pool(
     device const bfloat* norm_w   [[buffer(4)]], // [512]
     device bfloat*      latent_out [[buffer(5)]], // [n_out, 512]
     constant CompR2Params& P      [[buffer(6)]],
+    device float*       kv_state1 [[buffer(7)]], // spare lane state when use_rows
+    device float*       sc_state1 [[buffer(8)]],
+    device const RowDesc* rows    [[buffer(9)]],
     uint tid [[thread_index_in_threadgroup]],
     uint tg  [[threadgroup_position_in_grid]] // output group index (0..n_out-1)
 ) {
@@ -846,19 +866,33 @@ kernel void compressor_r2_pool(
     // Simplified clean kernel: handles both prefill (pairs within [0..M)) and decode (uses state[0] + kv_raw[0])
     uint d = tid;
     uint out_idx = tg;
-    uint p1_global = ((P.start_pos / 2u) + out_idx) * 2u + 1u;
+    uint local_out = tg;
+    uint start_pos = P.start_pos;
+    uint row_base = 0u;
+    device float* kstate = kv_state;
+    device float* sstate = sc_state;
+    if (P.use_rows) {
+        RowDesc R = rows[out_idx];
+        // Compressor descriptor reuses fields: pos=lane start, r=local output,
+        // win_buf_base=lane row base in kv_raw.
+        start_pos = R.pos;
+        local_out = R.r;
+        row_base = R.win_buf_base;
+        if (R.lane != 0u) { kstate = kv_state1; sstate = sc_state1; }
+    }
+    uint p1_global = ((start_pos / 2u) + local_out) * 2u + 1u;
     uint p0_global = p1_global - 1u;
 
     float k0, s0, k1, s1;
-    if (p0_global >= P.start_pos) {
-        uint i0 = p0_global - P.start_pos;
+    if (p0_global >= start_pos) {
+        uint i0 = row_base + (p0_global - start_pos);
         k0 = kv_raw[ulong(i0) * 512u + d];
         s0 = gate_raw[ulong(i0) * 512u + d];
     } else {
-        k0 = kv_state[d];
-        s0 = sc_state[d];
+        k0 = kstate[d];
+        s0 = sstate[d];
     }
-    uint i1 = p1_global - P.start_pos;
+    uint i1 = row_base + (p1_global - start_pos);
     k1 = kv_raw[ulong(i1) * 512u + d];
     s1 = gate_raw[ulong(i1) * 512u + d];
 
@@ -4616,7 +4650,7 @@ kernel void hc_post_rms_pre_norm(
 
 // 3. MEGA-FUSED kv_norm + forward RoPE + window_kv_write!
 // Grid: (M, 1, 1), TG: (128, 1, 1) -> each thread handles 1 bfloat4 (4 dims) of D=512!
-struct KvFusedParams { uint M; uint start_pos; uint win_size; uint write_ring_start; float eps; uint trunk_len; uint leaf_depth; };
+struct KvFusedParams { uint M; uint start_pos; uint win_size; uint write_ring_start; float eps; uint trunk_len; uint leaf_depth; uint use_rows; };
 kernel void kv_norm_rope_win_write(
     device const bfloat* kv_in   [[buffer(0)]], // [M, 512]
     device const bfloat* kv_nw   [[buffer(1)]], // [512]
@@ -4624,10 +4658,20 @@ kernel void kv_norm_rope_win_write(
     device bfloat*       kv_norm [[buffer(3)]], // [M, 512]
     device bfloat*       win_kv  [[buffer(4)]], // [128, 512]
     constant KvFusedParams& P    [[buffer(5)]],
+    device bfloat*       win_kv1 [[buffer(6)]], // spare lane ring when P.use_rows
+    device const RowDesc* rows   [[buffer(7)]],
     uint tid [[thread_index_in_threadgroup]],   // 0..127
     uint m   [[threadgroup_position_in_grid]]
 ) {
     if (m >= P.M) return;
+    RowDesc R;
+    if (P.use_rows) R = rows[m];
+    else {
+        R.lane = 0u; R.r = m;
+        R.pos = (P.trunk_len > 0u && m >= P.trunk_len) ? (P.start_pos + P.leaf_depth) : (P.start_pos + m);
+        R.kv_out_row = m;
+        R.ring_write = (m >= P.write_ring_start) ? 1u : 0u;
+    }
     uint d = tid * 4u;
     float4 v = float4(*reinterpret_cast<device const bfloat4*>(kv_in + ulong(m) * 512u + d));
     float sq = simd_sum(dot(v, v));
@@ -4640,8 +4684,8 @@ kernel void kv_norm_rope_win_write(
     float4 nw = float4(*reinterpret_cast<device const bfloat4*>(kv_nw + d));
     float4 y  = nw * (v * sb[0]);
     // Apply forward RoPE to last 64 dims (d >= 448, i.e., tid >= 112 -> 2 pairs per thread!)
-    bool is_leaf = (P.trunk_len > 0u && m >= P.trunk_len);
-    uint eff_pos = is_leaf ? (P.start_pos + P.leaf_depth) : (P.start_pos + m);
+    bool is_leaf = (!P.use_rows && P.trunk_len > 0u && m >= P.trunk_len);
+    uint eff_pos = P.use_rows ? R.pos : (is_leaf ? (P.start_pos + P.leaf_depth) : (P.start_pos + m));
     if (d >= 448u) {
         uint pos = eff_pos;
         uint roff = d - 448u; // 0, 4, 8, ..., 60
@@ -4653,11 +4697,13 @@ kernel void kv_norm_rope_win_write(
         y = float4(x0 * c0 - x1 * s0, x0 * s0 + x1 * c0, x2 * c1 - x3 * s1, x2 * s1 + x3 * c1);
     }
     bfloat4 out4 = bfloat4(y);
-    *reinterpret_cast<device bfloat4*>(kv_norm + ulong(m) * 512u + d) = out4;
+    uint out_row = P.use_rows ? R.kv_out_row : m;
+    *reinterpret_cast<device bfloat4*>(kv_norm + ulong(out_row) * 512u + d) = out4;
     // Uncommitted rows live in unused space beyond the logical window.
-    if (m >= P.write_ring_start) {
-        uint slot = (P.start_pos + m) & (P.win_size - 1u);
-        *reinterpret_cast<device bfloat4*>(win_kv + ulong(slot) * 512u + d) = out4;
+    if (P.use_rows ? (R.ring_write != 0u) : (m >= P.write_ring_start)) {
+        uint slot = (P.use_rows ? R.pos : (P.start_pos + m)) & (P.win_size - 1u);
+        device bfloat* ring = (P.use_rows && R.lane != 0u) ? win_kv1 : win_kv;
+        *reinterpret_cast<device bfloat4*>(ring + ulong(slot) * 512u + d) = out4;
     }
 }
 
@@ -4673,6 +4719,8 @@ kernel void csa2_sparse_attn_decode_v4(
     device bfloat*       O        [[buffer(6)]],
     constant AttnParams& P        [[buffer(7)]],
     device const bfloat* alt_ckv  [[buffer(8)]],
+    device const bfloat* comp_kv1 [[buffer(9)]],
+    device const RowDesc* rows    [[buffer(10)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]],
     uint2 tg  [[threadgroup_position_in_grid]]
@@ -4691,15 +4739,24 @@ kernel void csa2_sparse_attn_decode_v4(
     float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
     float m_max = -1e30f, l_sum = 0.0f;
 
-    bool is_leaf = (P.trunk_len > 0u && m >= P.trunk_len);
-    uint cur_pos = is_leaf ? (P.start_pos + P.leaf_depth) : (P.start_pos + m);
-    if(P.stop_at && cur_pos+1u>=P.stop_at)return;
+    bool is_leaf = (!P.use_rows && P.trunk_len > 0u && m >= P.trunk_len);
+    uint cur_pos = P.use_rows ? rows[m].pos : (is_leaf ? (P.start_pos + P.leaf_depth) : (P.start_pos + m));
+    if(!P.use_rows && P.stop_at && cur_pos+1u>=P.stop_at)return;
+    uint win_base = P.win_base_pos, win_buf_base = 0u, row_topk = P.topk_comp;
+    uint topk_stride = P.topk_stride ? P.topk_stride : P.topk_comp;
+    device const bfloat* ckv = comp_kv;
+    if (P.use_rows) {
+        RowDesc R = rows[m];
+        win_base = R.win_start_pos; win_buf_base = R.win_buf_base;
+        row_topk = (P.ratio > 0u) ? min(P.topk_comp, (R.lane_start + R.lane_rows) / P.ratio) : 0u;
+        if (R.lane != 0u) ckv = comp_kv1;
+    }
     uint win_start = (cur_pos + 1u > P.win_size) ? (cur_pos + 1u - P.win_size) : 0u;
-    if (P.is_prefill) win_start = max(win_start, P.win_base_pos);
+    if (P.is_prefill) win_start = max(win_start, win_base);
     uint win_mask = 255u;
 
     for (uint pos = win_start + sg; pos <= cur_pos; pos += 8u) {
-        uint kv_slot = (is_leaf && pos == cur_pos) ? ((P.start_pos + m) & win_mask) : (P.is_prefill ? (pos - P.win_base_pos) : (pos & win_mask));
+        uint kv_slot = (is_leaf && pos == cur_pos) ? ((P.start_pos + m) & win_mask) : (P.is_prefill ? (pos - win_base + win_buf_base) : (pos & win_mask));
         device const bfloat* kp = win_kv + ulong(kv_slot) * 512u + lane * 16u;
         float4 k0 = float4(*reinterpret_cast<device const bfloat4*>(kp + 0u));
         float4 k1 = float4(*reinterpret_cast<device const bfloat4*>(kp + 4u));
@@ -4714,12 +4771,12 @@ kernel void csa2_sparse_attn_decode_v4(
         m_max = nm;
     }
 
-    if (P.topk_comp > 0u) {
-        device const int* idxs = comp_idx + ulong(m) * P.topk_comp;
-        for (uint t = sg; t < P.topk_comp; t += 8u) {
+    if (row_topk > 0u) {
+        device const int* idxs = comp_idx + ulong(m) * topk_stride;
+        for (uint t = sg; t < row_topk; t += 8u) {
             int ci = idxs[t];
             if (ci < 0) continue;
-            device const bfloat* kp = (is_leaf && uint(ci) == P.alt_comp_pos) ? (alt_ckv + ulong(m - P.trunk_len) * 512u + lane * 16u) : (comp_kv + ulong(ci) * 512u + lane * 16u);
+            device const bfloat* kp = (is_leaf && uint(ci) == P.alt_comp_pos) ? (alt_ckv + ulong(m - P.trunk_len) * 512u + lane * 16u) : (ckv + ulong(ci) * 512u + lane * 16u);
             float4 k0 = float4(*reinterpret_cast<device const bfloat4*>(kp + 0u));
             float4 k1 = float4(*reinterpret_cast<device const bfloat4*>(kp + 4u));
             float4 k2 = float4(*reinterpret_cast<device const bfloat4*>(kp + 8u));
@@ -4888,21 +4945,38 @@ kernel void indexer_scores_mma(
     device float*        scores  [[buffer(3)]], // [M, comp_len]
     constant IndexerParams& P    [[buffer(4)]],
     device const bfloat* alt_K   [[buffer(5)]],
+    device const bfloat* K1      [[buffer(6)]], // spare lane index keys when use_rows
+    device const RowDesc* rows   [[buffer(7)]],
     uint tid_tg [[thread_index_in_threadgroup]],
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint2 tg    [[threadgroup_position_in_grid]] // (k_blk, m)
 ) {
     const uint m = tg.y;
     const uint t_base = tg.x * 64u;
-    if (m >= P.M || t_base >= P.comp_len) return;
+    if (m >= P.M) return;
+    RowDesc R;
+    uint cur_pos, row_comp_len, score_stride;
+    device const bfloat* Krow = K;
+    if (P.use_rows) {
+        R = rows[m];
+        cur_pos = R.pos;
+        row_comp_len = (R.lane_start + R.lane_rows) / P.ratio;
+        score_stride = P.score_stride ? P.score_stride : row_comp_len;
+        if (R.lane != 0u) Krow = K1;
+    } else {
+        const bool is_leaf0 = (P.trunk_len > 0u && m >= P.trunk_len);
+        cur_pos = is_leaf0 ? (P.start_pos + P.leaf_depth) : (P.start_pos + m);
+        row_comp_len = P.comp_len;
+        score_stride = P.score_stride ? P.score_stride : P.comp_len;
+    }
+    if (t_base >= row_comp_len) return;
 
     // Causal bound: if entire 64-key block is strictly future, write -inf and return immediately!
-    const bool is_leaf = (P.trunk_len > 0u && m >= P.trunk_len);
-    const uint cur_pos = is_leaf ? (P.start_pos + P.leaf_depth) : (P.start_pos + m);
+    const bool is_leaf = (!P.use_rows && P.trunk_len > 0u && m >= P.trunk_len);
     const uint max_valid_t = (cur_pos + 1u) / P.ratio; // valid t satisfy (t+1)*ratio <= cur_pos+1 => t < max_valid_t
     if (t_base >= max_valid_t) {
-        if (tid_tg < 64u && t_base + tid_tg < P.comp_len) {
-            scores[ulong(m) * P.comp_len + (t_base + tid_tg)] = -1e30f;
+        if (tid_tg < 64u && t_base + tid_tg < row_comp_len) {
+            scores[ulong(m) * score_stride + (t_base + tid_tg)] = -1e30f;
         }
         return;
     }
@@ -4935,8 +5009,8 @@ kernel void indexer_scores_mma(
             uint row = tid_tg >> 1, col = (tid_tg & 1u) * 16u;
             uint gt = t_base + row;
             threadgroup half* dst = Ks + row * 32u + col;
-            if (gt < P.comp_len) {
-                device const bfloat* kp = (is_leaf && gt == P.alt_comp_pos) ? (alt_K + ulong(m - P.trunk_len) * 128u + d_base + col) : (K + ulong(gt) * 128u + d_base + col);
+            if (gt < row_comp_len) {
+                device const bfloat* kp = (is_leaf && gt == P.alt_comp_pos) ? (alt_K + ulong(m - P.trunk_len) * 128u + d_base + col) : (Krow + ulong(gt) * 128u + d_base + col);
                 #pragma unroll
                 for (uint u = 0u; u < 16u; u += 4u)
                     *reinterpret_cast<threadgroup half4*>(dst + u) = half4(float4(*reinterpret_cast<device const bfloat4*>(kp + u)));
@@ -4975,9 +5049,9 @@ kernel void indexer_scores_mma(
     // 64 keys: first 64 threads each sum 32 heads!
     if (tid_tg < 64u) {
         uint gt = t_base + tid_tg;
-        if (gt < P.comp_len) {
+        if (gt < row_comp_len) {
             if (gt >= max_valid_t) {
-                scores[ulong(m) * P.comp_len + gt] = -1e30f;
+                scores[ulong(m) * score_stride + gt] = -1e30f;
             } else {
                 float s = 0.0f;
                 #pragma unroll
@@ -4985,7 +5059,7 @@ kernel void indexer_scores_mma(
                     float d = scratch[h * 64u + tid_tg];
                     s += max(d, 0.0f) * w_sh[h];
                 }
-                scores[ulong(m) * P.comp_len + gt] = (gt < max_valid_t) ? (s * P.weight_scale) : -1e30f;
+                scores[ulong(m) * score_stride + gt] = (gt < max_valid_t) ? (s * P.weight_scale) : -1e30f;
             }
         }
     }
@@ -5241,6 +5315,7 @@ kernel void csa2_sparse_attn_prefill_mma_v2(
 struct Csa2MmaParams {
     uint M; uint H; uint D; uint win_size; uint comp_len; uint topk_comp;
     uint start_pos; uint is_prefill; uint h_offset; uint stride_k; uint win_base_pos; float scale;
+    uint use_rows; uint ratio; uint topk_stride;
 };
 
 // 1. QK^T: S[m, 0..31, 0..total_keys-1] = Q[m, h_off..h_off+31, 512] @ KV^T * scale
@@ -5252,21 +5327,33 @@ kernel void csa2_qk_32x64_mma(
     device const int*    comp_idx [[buffer(3)]],
     device half*         S_out    [[buffer(4)]], // [M, 32, stride_k=640]
     constant Csa2MmaParams& P     [[buffer(5)]],
+    device const bfloat* comp_kv1 [[buffer(6)]],
+    device const RowDesc* rows    [[buffer(7)]],
     uint tid_tg [[thread_index_in_threadgroup]],
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint2 tg    [[threadgroup_position_in_grid]] // (k_blk 0..9, m 0..M-1)
 ) {
     const uint m = tg.y, k_base = tg.x * 64u;
     if (m >= P.M) return;
-    const uint cur_pos = P.start_pos + m;
+    uint cur_pos = P.start_pos + m;
+    uint win_base = P.win_base_pos, win_buf_base = 0u;
+    uint row_topk = P.topk_comp;
+    uint topk_stride = P.topk_stride ? P.topk_stride : P.topk_comp;
+    device const bfloat* ckv = comp_kv;
+    if (P.use_rows) {
+        RowDesc R = rows[m];
+        cur_pos = R.pos; win_base = R.win_start_pos; win_buf_base = R.win_buf_base;
+        row_topk = (P.ratio > 0u) ? min(P.topk_comp, (R.lane_start + R.lane_rows) / P.ratio) : 0u;
+        if (R.lane != 0u) ckv = comp_kv1;
+    }
     uint win_start = (cur_pos + 1u > P.win_size) ? (cur_pos + 1u - P.win_size) : 0u;
-    if (P.is_prefill) win_start = max(win_start, P.win_base_pos);
+    if (P.is_prefill) win_start = max(win_start, win_base);
     const uint win_cnt = cur_pos + 1u - win_start;
-    const uint total_keys = min(win_cnt + P.topk_comp, P.stride_k);
+    const uint total_keys = min(win_cnt + row_topk, P.stride_k);
     if (k_base >= total_keys) return;
 
     const uint win_mask = 255u;
-    device const int* idxs = (P.topk_comp > 0u) ? (comp_idx + ulong(m) * P.topk_comp) : nullptr;
+    device const int* idxs = (row_topk > 0u) ? (comp_idx + ulong(m) * topk_stride) : nullptr;
 
     // Pre-resolve 64 key pointers in threadgroup memory (512 bytes)
     threadgroup float scratch[32u * 64u]; // 8 KB aliased!
@@ -5279,7 +5366,7 @@ kernel void csa2_qk_32x64_mma(
             k_src[tid_tg] = -1;
         } else if (ki < win_cnt) {
             uint pos = win_start + ki;
-            uint slot = P.is_prefill ? (pos - P.win_base_pos) : (pos & win_mask);
+            uint slot = P.is_prefill ? (pos - win_base + win_buf_base) : (pos & win_mask);
             k_src[tid_tg] = -int(slot) - 2;
         } else {
             int ci = idxs[ki - win_cnt];
@@ -5314,7 +5401,7 @@ kernel void csa2_qk_32x64_mma(
             if (src != -1) {
                 device const bfloat* kp = (src <= -2)
                     ? (win_kv  + ulong(-src - 2) * 512u + d_base + col)
-                    : (comp_kv + ulong(src)      * 512u + d_base + col);
+                    : (ckv + ulong(src)      * 512u + d_base + col);
                 #pragma unroll
                 for (uint u = 0u; u < 16u; u += 4u)
                     *reinterpret_cast<threadgroup half4*>(dst + u) = half4(float4(*reinterpret_cast<device const bfloat4*>(kp + u)));
@@ -5364,16 +5451,23 @@ kernel void csa2_softmax_32(
     device half*         SP    [[buffer(0)]], // [M, 32, stride_k=640]
     device const float*  sink  [[buffer(1)]], // [64]
     constant Csa2MmaParams& P  [[buffer(2)]],
+    device const RowDesc* rows [[buffer(3)]],
     uint lane [[thread_index_in_simdgroup]],
     uint2 tg  [[threadgroup_position_in_grid]] // (h_local 0..31, m 0..M-1)
 ) {
     const uint hr = tg.x, m = tg.y;
     if (hr >= 32u || m >= P.M) return;
     constexpr float LOG2E = 1.4426950408889634f;
-    const uint cur_pos = P.start_pos + m;
+    uint cur_pos = P.start_pos + m;
+    uint win_base = P.win_base_pos, row_topk = P.topk_comp;
+    if (P.use_rows) {
+        RowDesc R = rows[m];
+        cur_pos = R.pos; win_base = R.win_start_pos;
+        row_topk = (P.ratio > 0u) ? min(P.topk_comp, (R.lane_start + R.lane_rows) / P.ratio) : 0u;
+    }
     uint win_start = (cur_pos + 1u > P.win_size) ? (cur_pos + 1u - P.win_size) : 0u;
-    if (P.is_prefill) win_start = max(win_start, P.win_base_pos);
-    const uint total_keys = min((cur_pos + 1u - win_start) + P.topk_comp, P.stride_k);
+    if (P.is_prefill) win_start = max(win_start, win_base);
+    const uint total_keys = min((cur_pos + 1u - win_start) + row_topk, P.stride_k);
 
     device half* row = SP + (ulong(m) * 32u + hr) * P.stride_k;
     float s_val = sink[P.h_offset + hr];
@@ -5410,19 +5504,30 @@ kernel void csa2_pv_32x64_mma(
     device const float*  freqs    [[buffer(4)]], // [max_seq, 64]
     device bfloat*       O        [[buffer(5)]], // [M, 64, 512]
     constant Csa2MmaParams& P     [[buffer(6)]],
+    device const bfloat* comp_kv1 [[buffer(7)]],
+    device const RowDesc* rows    [[buffer(8)]],
     uint tid_tg [[thread_index_in_threadgroup]],
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint2 tg    [[threadgroup_position_in_grid]] // (d_blk 0..7, m 0..M-1)
 ) {
     const uint m = tg.y, d_base = tg.x * 64u;
     if (m >= P.M || d_base >= 512u) return;
-    const uint cur_pos = P.start_pos + m;
+    uint cur_pos = P.start_pos + m;
+    uint win_base = P.win_base_pos, win_buf_base = 0u, row_topk = P.topk_comp;
+    uint topk_stride = P.topk_stride ? P.topk_stride : P.topk_comp;
+    device const bfloat* ckv = comp_kv;
+    if (P.use_rows) {
+        RowDesc R = rows[m];
+        cur_pos = R.pos; win_base = R.win_start_pos; win_buf_base = R.win_buf_base;
+        row_topk = (P.ratio > 0u) ? min(P.topk_comp, (R.lane_start + R.lane_rows) / P.ratio) : 0u;
+        if (R.lane != 0u) ckv = comp_kv1;
+    }
     uint win_start = (cur_pos + 1u > P.win_size) ? (cur_pos + 1u - P.win_size) : 0u;
-    if (P.is_prefill) win_start = max(win_start, P.win_base_pos);
+    if (P.is_prefill) win_start = max(win_start, win_base);
     const uint win_cnt = cur_pos + 1u - win_start;
-    const uint total_keys = min(win_cnt + P.topk_comp, P.stride_k);
+    const uint total_keys = min(win_cnt + row_topk, P.stride_k);
     const uint win_mask = 255u;
-    device const int* idxs = (P.topk_comp > 0u) ? (comp_idx + ulong(m) * P.topk_comp) : nullptr;
+    device const int* idxs = (row_topk > 0u) ? (comp_idx + ulong(m) * topk_stride) : nullptr;
 
     threadgroup float scratch[32u * 64u]; // 8 KB aliased!
     threadgroup half* Ps = reinterpret_cast<threadgroup half*>(scratch); // 32 x 32 = 2 KB
@@ -5461,12 +5566,12 @@ kernel void csa2_pv_32x64_mma(
             if (ki < total_keys) {
                 if (ki < win_cnt) {
                     uint pos = win_start + ki;
-                    uint slot = P.is_prefill ? (pos - P.win_base_pos) : (pos & win_mask);
+                    uint slot = P.is_prefill ? (pos - win_base + win_buf_base) : (pos & win_mask);
                     kp = win_kv + ulong(slot) * 512u + d_base + dc;
                     ok = true;
                 } else {
                     int ci = idxs[ki - win_cnt];
-                    if (ci >= 0) { kp = comp_kv + ulong(ci) * 512u + d_base + dc; ok = true; }
+                    if (ci >= 0) { kp = ckv + ulong(ci) * 512u + d_base + dc; ok = true; }
                 }
             }
             if (ok) {
@@ -9088,21 +9193,32 @@ kernel void csa2_qk_64x64_mpp_v13(
     device const int*    comp_idx [[buffer(3)]],
     device bfloat*       S_out    [[buffer(4)]], // [M, 64, stride_k]
     constant Csa2MmaParams& P     [[buffer(5)]],
+    device const bfloat* comp_kv1 [[buffer(6)]],
+    device const RowDesc* rows    [[buffer(7)]],
     uint tid [[thread_index_in_threadgroup]],
     uint2 tg [[threadgroup_position_in_grid]]
 ) {
     constexpr int BM = 64, BN = 64, BK = 32;
     const uint m = tg.y, k_base = tg.x * 64u;
     if (m >= P.M) return;
-    const uint cur_pos = P.start_pos + m;
+    uint cur_pos = P.start_pos + m;
+    uint win_base = P.win_base_pos, win_buf_base = 0u, row_topk = P.topk_comp;
+    uint topk_stride = P.topk_stride ? P.topk_stride : P.topk_comp;
+    device const bfloat* ckv = comp_kv;
+    if (P.use_rows) {
+        RowDesc R = rows[m];
+        cur_pos = R.pos; win_base = R.win_start_pos; win_buf_base = R.win_buf_base;
+        row_topk = (P.ratio > 0u) ? min(P.topk_comp, (R.lane_start + R.lane_rows) / P.ratio) : 0u;
+        if (R.lane != 0u) ckv = comp_kv1;
+    }
     uint win_start = (cur_pos + 1u > P.win_size) ? (cur_pos + 1u - P.win_size) : 0u;
-    if (P.is_prefill) win_start = max(win_start, P.win_base_pos);
+    if (P.is_prefill) win_start = max(win_start, win_base);
     const uint win_cnt = cur_pos + 1u - win_start;
-    const uint total_keys = min(win_cnt + P.topk_comp, P.stride_k);
+    const uint total_keys = min(win_cnt + row_topk, P.stride_k);
     if (k_base >= total_keys) return;
 
     const uint win_mask = 255u;
-    device const int* idxs = (P.topk_comp > 0u) ? (comp_idx + ulong(m) * P.topk_comp) : nullptr;
+    device const int* idxs = (row_topk > 0u) ? (comp_idx + ulong(m) * topk_stride) : nullptr;
 
     threadgroup bfloat Cs[BM * BN]; // 8 KB (aliased with Qs=4KB + Ks=4KB = 8KB)
     threadgroup bfloat* Qs = Cs;
@@ -9114,7 +9230,7 @@ kernel void csa2_qk_64x64_mpp_v13(
             k_src[tid] = -1;
         } else if (ki < win_cnt) {
             uint pos = win_start + ki;
-            uint slot = P.is_prefill ? (pos - P.win_base_pos) : (pos & win_mask);
+            uint slot = P.is_prefill ? (pos - win_base + win_buf_base) : (pos & win_mask);
             k_src[tid] = -int(slot) - 2;
         } else {
             int ci = idxs[ki - win_cnt];
@@ -9135,7 +9251,7 @@ kernel void csa2_qk_64x64_mpp_v13(
     const uint row = tid >> 1, col = (tid & 1u) * 16u;
     const int src = k_src[row];
     device const bfloat* k_row_ptr = (src == -1) ? nullptr :
-        ((src <= -2) ? (win_kv + ulong(-src - 2) * 512u) : (comp_kv + ulong(src) * 512u));
+        ((src <= -2) ? (win_kv + ulong(-src - 2) * 512u) : (ckv + ulong(src) * 512u));
 
     for (uint d_base = 0u; d_base < 512u; d_base += 32u) {
         {
@@ -9180,16 +9296,23 @@ kernel void csa2_softmax_64_v13(
     device bfloat*       SP   [[buffer(0)]],
     device const float*  sink [[buffer(1)]],
     constant Csa2MmaParams& P [[buffer(2)]],
+    device const RowDesc* rows [[buffer(3)]],
     uint lane [[thread_index_in_simdgroup]],
     uint2 tg  [[threadgroup_position_in_grid]]
 ) {
     const uint h = tg.x, m = tg.y;
     if (h >= 64u || m >= P.M) return;
     constexpr float LOG2E = 1.4426950408889634f;
-    const uint cur_pos = P.start_pos + m;
+    uint cur_pos = P.start_pos + m;
+    uint win_base = P.win_base_pos, row_topk = P.topk_comp;
+    if (P.use_rows) {
+        RowDesc R = rows[m];
+        cur_pos = R.pos; win_base = R.win_start_pos;
+        row_topk = (P.ratio > 0u) ? min(P.topk_comp, (R.lane_start + R.lane_rows) / P.ratio) : 0u;
+    }
     uint win_start = (cur_pos + 1u > P.win_size) ? (cur_pos + 1u - P.win_size) : 0u;
-    if (P.is_prefill) win_start = max(win_start, P.win_base_pos);
-    const uint total_keys = min((cur_pos + 1u - win_start) + P.topk_comp, P.stride_k);
+    if (P.is_prefill) win_start = max(win_start, win_base);
+    const uint total_keys = min((cur_pos + 1u - win_start) + row_topk, P.stride_k);
 
     device bfloat* row = SP + (ulong(m) * 64u + h) * P.stride_k;
     float s_val = sink[h];
@@ -9226,19 +9349,30 @@ kernel void csa2_pv_64x64_mpp_v13(
     device const float*  freqs    [[buffer(4)]], // [max_seq, 64]
     device bfloat*       O        [[buffer(5)]], // [M, 64, 512]
     constant Csa2MmaParams& P     [[buffer(6)]],
+    device const bfloat* comp_kv1 [[buffer(7)]],
+    device const RowDesc* rows    [[buffer(8)]],
     uint tid [[thread_index_in_threadgroup]],
     uint2 tg [[threadgroup_position_in_grid]]
 ) {
     constexpr int BM = 64, BN = 64, BK = 32;
     const uint m = tg.y, d_base = tg.x * 64u;
     if (m >= P.M || d_base >= 512u) return;
-    const uint cur_pos = P.start_pos + m;
+    uint cur_pos = P.start_pos + m;
+    uint win_base = P.win_base_pos, win_buf_base = 0u, row_topk = P.topk_comp;
+    uint topk_stride = P.topk_stride ? P.topk_stride : P.topk_comp;
+    device const bfloat* ckv = comp_kv;
+    if (P.use_rows) {
+        RowDesc R = rows[m];
+        cur_pos = R.pos; win_base = R.win_start_pos; win_buf_base = R.win_buf_base;
+        row_topk = (P.ratio > 0u) ? min(P.topk_comp, (R.lane_start + R.lane_rows) / P.ratio) : 0u;
+        if (R.lane != 0u) ckv = comp_kv1;
+    }
     uint win_start = (cur_pos + 1u > P.win_size) ? (cur_pos + 1u - P.win_size) : 0u;
-    if (P.is_prefill) win_start = max(win_start, P.win_base_pos);
+    if (P.is_prefill) win_start = max(win_start, win_base);
     const uint win_cnt = cur_pos + 1u - win_start;
-    const uint total_keys = min(win_cnt + P.topk_comp, P.stride_k);
+    const uint total_keys = min(win_cnt + row_topk, P.stride_k);
     const uint win_mask = 255u;
-    device const int* idxs = (P.topk_comp > 0u) ? (comp_idx + ulong(m) * P.topk_comp) : nullptr;
+    device const int* idxs = (row_topk > 0u) ? (comp_idx + ulong(m) * topk_stride) : nullptr;
 
     threadgroup float Cs[BM * BN]; // 16 KB (aliased with Ps=4KB + Vs=4KB = 8KB)
     threadgroup bfloat* Ps = reinterpret_cast<threadgroup bfloat*>(Cs); // [64, 32]
@@ -9275,11 +9409,11 @@ kernel void csa2_pv_64x64_mpp_v13(
             if (ki < total_keys) {
                 if (ki < win_cnt) {
                     uint pos = win_start + ki;
-                    uint slot = P.is_prefill ? (pos - P.win_base_pos) : (pos & win_mask);
+                    uint slot = P.is_prefill ? (pos - win_base + win_buf_base) : (pos & win_mask);
                     kp = win_kv + ulong(slot) * 512u + d_base + v_dc;
                 } else {
                     int ci = idxs[ki - win_cnt];
-                    if (ci >= 0) kp = comp_kv + ulong(ci) * 512u + d_base + v_dc;
+                    if (ci >= 0) kp = ckv + ulong(ci) * 512u + d_base + v_dc;
                 }
             }
             if (kp != nullptr) {
@@ -10224,17 +10358,33 @@ kernel void head12_m12_g4(device const bfloat* X [[buffer(0)]],device const bflo
 kernel void exact_index_select(
     device const float* scores [[buffer(0)]],device int* indices [[buffer(1)]],
     constant IndexerParams& P [[buffer(2)]],
+    device const RowDesc* rows [[buffer(3)]],
     uint tid [[thread_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],uint m [[threadgroup_position_in_grid]]
 ) {
-    const uint depth=(P.trunk_len && m>=P.trunk_len)?P.leaf_depth:m;
-    const uint n=min((P.start_pos+depth+1u)/P.ratio,P.comp_len), k=P.topk;
-    device int* out=indices+ulong(m)*k;
+    uint start_pos=P.start_pos, comp_len=P.comp_len, topk=P.topk;
+    uint score_stride=P.score_stride?P.score_stride:comp_len;
+    uint topk_stride=P.topk_stride?P.topk_stride:topk;
+    uint pos=m;
+    if(P.use_rows){
+        RowDesc R=rows[m];
+        start_pos=R.lane_start;
+        comp_len=(R.lane_start+R.lane_rows)/P.ratio;
+        topk=min(P.topk,comp_len);
+        score_stride=P.score_stride?P.score_stride:comp_len;
+        topk_stride=P.topk_stride?P.topk_stride:topk;
+        pos=R.pos;
+    } else {
+        const uint depth=(P.trunk_len && m>=P.trunk_len)?P.leaf_depth:m;
+        pos=start_pos+depth;
+    }
+    const uint n=min((pos+1u)/P.ratio,comp_len), k=topk;
+    device int* out=indices+ulong(m)*topk_stride;
     if(n<=k) {
         for(uint i=tid;i<k;i+=256u)out[i]=i<n?int(i):-1;
         return;
     }
-    device const float* row=scores+ulong(m)*P.comp_len;
+    device const float* row=scores+ulong(m)*score_stride;
     threadgroup atomic_uint hist[2048];
     threadgroup uint2 block[8];
     threadgroup uint2 chosen;

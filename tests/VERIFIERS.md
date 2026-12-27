@@ -7,9 +7,13 @@ Build from the repository root on Apple Silicon with the Metal 4 SDK.
 `make test-prefill-pair` runs two synthetic lanes through the resident-lane
 prefill coordinator with deterministic row accumulators and KV maps, in both
 row-packed and serial-fallback modes, and compares per-lane outputs and KV
-with serial solo prefill. It also checks `--batch-prefill` flag-off behaviour
-and that the production engine reports the attention/indexer/KV blockers
-(see `docs/batch-prefill.md`).
+with serial solo prefill. It also builds the shared `PrefillPairPlan`
+per-row descriptors and checks a deterministic CPU model of the row-packed
+semantics (per-lane hidden/KV/ring/compressor/indexer/Engram/MTP/CED tail)
+exactly against two solo prefills, checks eligibility fallbacks (count<=12,
+checkpoint threshold, mixed CED/options, scratch bound, invalid pairs), flag
+off behaviour, and that the production engine reports row-packed supported
+(see `docs/batch-prefill.md`). It does not execute Metal kernels.
 
 `make test-dual-scheduler` runs the CPU scheduler under AddressSanitizer
 and UndefinedBehaviorSanitizer. It checks immediate solo progress, 200

@@ -88,6 +88,186 @@ if drafts:
     server=(src/'server.mm').read_text()
     shortlist=server[server.index('        // Build zero-quantization All-ASCII'):server.index('        ds41::DS41Engine eng;')]
     (out/'shortlist.inc').write_text(shortlist)
+
+# ---------------------------------------------------------------------------
+# Strip the --batch-prefill 2 row-packed extension from the forward body
+# copied into the bounded paired-decode verifier. The verifier exercises the
+# scalar/paired decode shapes only; its audits below still check every
+# attention/compressor binding and command-buffer boundary in the retained
+# code. Pair-only code is validated by make test-prefill-pair instead.
+# ---------------------------------------------------------------------------
+def _match_brace(text, open_idx):
+    depth = 1
+    i = open_idx + 1
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == '/' and i + 1 < n and text[i + 1] == '/':
+            j = text.find('\n', i + 2)
+            i = n if j < 0 else j + 1
+            continue
+        if c == '/' and i + 1 < n and text[i + 1] == '*':
+            j = text.find('*/', i + 2)
+            if j < 0: raise RuntimeError('unterminated comment in forward')
+            i = j + 2
+            continue
+        if c in ('"', "'"):
+            q = c; i += 1
+            while i < n:
+                if text[i] == '\\': i += 2; continue
+                if text[i] == q: i += 1; break
+                i += 1
+            continue
+        if c == '{': depth += 1
+        elif c == '}':
+            depth -= 1
+            if depth == 0: return i
+        i += 1
+    raise RuntimeError('unbalanced braces while stripping pair code')
+
+def _skip_ws(text, i):
+    while i < len(text) and text[i].isspace(): i += 1
+    return i
+
+def _replace_pair_ternaries(text):
+    while True:
+        i = text.find('pair_active ?')
+        if i < 0: return text
+        j = i + len('pair_active ?')
+        depth = 0
+        k = j
+        nested = 0
+        while k < len(text):
+            c = text[k]
+            if c in '([{': depth += 1
+            elif c in ')]}':
+                if depth == 0: break
+                depth -= 1
+            elif c == '?' and depth == 0: nested += 1
+            elif c == ':' and depth == 0:
+                if nested == 0: break
+                nested -= 1
+            k += 1
+        if k >= len(text) or text[k] != ':':
+            raise RuntimeError('cannot parse pair_active ternary')
+        bstart = k + 1
+        depth = 0
+        nested = 0
+        m = bstart
+        while m < len(text):
+            c = text[m]
+            if c in '([{': depth += 1
+            elif c in ')]}':
+                if depth == 0: break
+                depth -= 1
+            elif c == '?' and depth == 0: nested += 1
+            elif c == ':' and depth == 0:
+                if nested == 0:
+                    raise RuntimeError('unexpected nested ternary in pair_active fallback')
+                nested -= 1
+            elif depth == 0 and (c in ';,' or c == '\n' and False):
+                break
+            elif depth == 0 and c == ';':
+                break
+            m += 1
+        fallback = text[bstart:m]
+        # trim whitespace so "X ? A : B" becomes "B"
+        text = text[:i] + fallback.strip() + text[m:]
+        # if stripping left an operator before/after, clean simple boundaries
+        text = text.replace('( ' , '(')
+
+def _strip_pair_extension(text):
+    # remove prep lambda
+    while True:
+        i = text.find('auto prep_pair_ced = [&]() {')
+        if i < 0: break
+        brace = text.index('{', i + len('auto prep_pair_ced = [&]() '))
+        j = _match_brace(text, brace)
+        semi = text.find(';', j)
+        if semi < 0: raise RuntimeError('prep_pair_ced terminator missing')
+        text = text[:i] + text[semi + 1:]
+    # remove pair state declaration block
+    a = text.find('        // Row-packed pair state.')
+    if a >= 0:
+        b = text.index('        bool ready318=false;', a)
+        text = text[:a] + text[b:]
+    # remove pair-only locals declared before compress logic
+    for pat in (
+        '            uint32_t p_clen[2] = {0u, 0u}, p_cstart[2] = {0u, 0u}, p_nnew[2] = {0u, 0u}, p_cbase[2] = {0u, 0u};\n',
+        '            uint32_t p_cmax = 0u, p_nnew_tot = 0u;\n',
+        '        const bool pair_seed_any = pair_active && (pair->seed_mtp[0] || pair->seed_mtp[1]);\n',
+        '            uint32_t p_prefix[2] = {0u, 0u}, p_wbase[2] = {0u, 0u};\n',
+    ):
+        text = text.replace(pat, '')
+    # special LM-head pair branch: keep the following scalar else-if as if
+    lm = '        if (!ced_encoder_only && pair_active && cfg.load_lm_head) {'
+    while lm in text:
+        i = text.index(lm)
+        brace = text.index('{', i + len('        if '))
+        j = _match_brace(text, brace)
+        after = _skip_ws(text, j + 1)
+        tail = text[after:]
+        if not tail.startswith('else if '):
+            raise RuntimeError('LM-head pair branch layout changed')
+        # drop pair branch and the "else " of the following if
+        text = text[:i] + text[after + len('else '):]
+    # replace pair branches in a loop
+    for _ in range(200):
+        changed = False
+        # if (pair_active) { ... } [else ...]
+        for cond in ('if (pair_active) {', 'if (!pair_active) {', 'if(pair_active){'):
+            pos = text.find(cond)
+            if pos < 0: continue
+            brace = text.index('{', pos + 3)
+            j = _match_brace(text, brace)
+            if cond == 'if (!pair_active) {':
+                text = text[:pos] + text[brace:j + 1] + text[j + 1:]
+                changed = True
+                break
+            after = _skip_ws(text, j + 1)
+            tail = text[after:]
+            if tail.startswith('else if'):
+                # remove branch and the else, keep following if
+                text = text[:pos] + text[after + len('else '):]
+                changed = True
+                break
+            elif tail.startswith('else'):
+                ebrace = text.index('{', after + len('else'))
+                ej = _match_brace(text, ebrace)
+                body = text[ebrace:ej + 1]
+                text = text[:pos] + body + text[ej + 1:]
+                changed = True
+                break
+            else:
+                text = text[:pos] + text[j + 1:]
+                changed = True
+                break
+        if changed: continue
+        # single-statement if (pair_active) ...
+        m = re.search(r'^[ \t]*if \(pair_active\)[^\{].*;\n', text, re.M)
+        if m:
+            text = text[:m.start()] + text[m.end():]
+            continue
+        break
+    if 'if (pair_active)' in text or 'if (!pair_active)' in text:
+        raise RuntimeError('unhandled pair_active branch in forward')
+    text = _replace_pair_ternaries(text)
+    text = text.replace('!pair_active && ', '')
+    text = text.replace('!pair_active', 'true')
+    text = text.replace('const bool pair_active = pair && pair->active;',
+                        'const bool pair_active = false; (void)pair;')
+    # final audit: no pair extension identifiers may leak into the verifier
+    for bad in ('pair_active ?', 'pair->', 'pair_rows', 'lane_arows', 'lane_astart',
+                'lane_abase', 'p_clen', 'p_cmax', 'prep_pair_ced', 'pair_bind_active',
+                'pair_tail_phase'):
+        if bad in text:
+            raise RuntimeError('pair extension leaked into verifier: ' + bad)
+    return '\n'.join(line.rstrip() for line in text.split('\n'))
+
+forward = s.index('int32_t DS41Engine::forward(')
+end = s.index('void DS41Engine::flush_mtp(', forward)
+_clean_fwd = _strip_pair_extension(s[forward:end])
+s = s[:forward] + _clean_fwd + s[end:]
 forward = s.index('int32_t DS41Engine::forward(')
 end = s.index('void DS41Engine::flush_mtp(', forward)
 dual = decl.replace('int32_t paired(', 'int32_t DS41Engine::paired(')+''' {

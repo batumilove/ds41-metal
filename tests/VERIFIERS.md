@@ -32,7 +32,9 @@ writes, a buffer overflow, recovery after a pause in reading and a
 simulated timeout. It checks that the admission callback cannot send
 bytes while holding the queue lock.
 No port is opened.
-The simulated timings do not measure model performance.
+The simulated timings do not measure model performance. Diagnostic builds
+with `DS41_FLOOR_TIMING=1` print `[floor]` per request and `[smallm]` and
+`[layer]` per forward; flag-off runs print none and behave identically.
 
 `make test-queue` is CPU-only and requires no model files. It checks
 single-owner access, ordered streaming starts, priority aging, cancellation,

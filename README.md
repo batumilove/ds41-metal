@@ -94,6 +94,9 @@ the next eligible request. It cannot evict two resident sequences.
   `[engram]` timing line to stderr (`layer`, `M`, `start_pos`, `unique`,
   `us`, `ev`). This replaced the concurrent fetch path behind the 2026-12-23
   GPU timeout. PR #5 contains the fix.
+* `DS41_FLOOR_TIMING=1` is a diagnostic environment variable. It prints
+  `[floor]` per request and `[smallm]` and `[layer]` per forward. It is off
+  by default; behaviour is identical when off.
 
 ### Draft-only flags (not deployed)
 

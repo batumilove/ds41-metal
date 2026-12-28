@@ -19,6 +19,37 @@
 
 namespace ds41 {
 
+namespace {
+struct FloorTimer {
+    uint64_t* slot;
+    uint64_t t0 = 0;
+    bool on;
+    FloorTimer(DS41Engine& e, uint64_t& s)
+        : slot(&s), on(e.floor.on) {
+        if (on) t0 = DS41Engine::FloorTiming::now_us();
+    }
+    ~FloorTimer() {
+        if (on) *slot += DS41Engine::FloorTiming::now_us() - t0;
+    }
+};
+struct SmallMTimer {
+    uint32_t m;
+    bool prefill;
+    bool on;
+    uint64_t t0 = 0;
+    SmallMTimer(bool on_, uint32_t m_)
+        : m(m_), prefill(m_ > 8u), on(on_) {
+        if (on) t0 = DS41Engine::FloorTiming::now_us();
+    }
+    ~SmallMTimer() {
+        if (!on) return;
+        const uint64_t us = DS41Engine::FloorTiming::now_us() - t0;
+        std::printf("[smallm] M=%u chunk_tokens=%u is_prefill=%d fwd_us=%llu\n",
+                    m, m, prefill ? 1 : 0, (unsigned long long)us);
+        std::fflush(stdout);
+    }
+};
+}
 
 // ---- Prefix KV disk tiers ---------------------------------------------------
 // One file per snapshot: header, tokens, sliding windows, compressor state, then
@@ -767,8 +798,23 @@ static void load_layer_common(MetalCtx& mtl, const SafetensorsRepo& repo,
 
 bool DS41Engine::init(const EngineConfig& config) {
     cfg = config;
+    {
+        const char* v = std::getenv("DS41_FLOOR_TIMING");
+        layer_timing_on = v && *v && std::strcmp(v, "0") != 0;
+        floor.on = v && *v && std::strcmp(v, "0") != 0;
+    }
     auto t0 = std::chrono::steady_clock::now();
     if (!mtl.init(cfg.shader_path.c_str())) return false;
+    if (layer_timing_on) {
+        for (id<MTLCounterSet> cs in mtl.device.counterSets) {
+            if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+                layer_timing_ts_set = cs;
+                break;
+            }
+        }
+        layer_timing_ts = layer_timing_ts_set != nil &&
+            [mtl.device supportsCounterSampling:MTLCounterSamplingPointAtDispatchBoundary];
+    }
     if (!repo.load_index(cfg.model_dir)) {
         std::fprintf(stderr, "Failed to load safetensors index from %s\n", cfg.model_dir.c_str());
         return false;
@@ -5918,6 +5964,15 @@ bool DS41Engine::prime234(const LayerWeights& L,id<MTLBuffer> tok234,unsigned co
     return true;
 }
 
+static inline void layer_split_wait(MetalCtx& mtl, id<MTLComputeCommandEncoder> __strong& enc,
+                                    id<MTLCommandBuffer> __strong& cb) {
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    cb = [mtl.queue commandBuffer];
+    enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+}
+
 int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start_pos,
                             bool return_all_logits, bool seed_mtp_kv, double* gpu_ms_out, bool greedy_only, int ced_mode,
                             const std::vector<EncodedImageSpan>* image_spans,
@@ -5926,6 +5981,7 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                             const std::function<bool()>& encoder_checkpoint) {
     @autoreleasepool {
         auto t0 = std::chrono::steady_clock::now();
+        SmallMTimer smallm(floor.on, M);
         // All target verification and one-token decode passes must use
         // these reductions. Prefill and DSpark retain their own paths.
         if (gpu_context_failed) {
@@ -6114,6 +6170,30 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
         // A guest may rotate the double-buffered Engram events. Keep the
         // original event for this chunk, even across a scheduler handoff.
         id<MTLSharedEvent> chunk_event14 = eng_event[1];
+        // LAYER_TIMING_BEGIN
+        auto layer_now_us = []() -> uint64_t {
+            return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        };
+        const bool layer_timed = layer_timing_on && is_prefill && M >= 64u;
+        bool layer_gpu = false, layer_fallback = false;
+        id<MTLCounterSampleBuffer> layer_csb = nil;
+        std::vector<uint64_t> layer_us;
+        if (layer_timed) {
+            layer_us.assign(size_t(cfg.num_layers), 0u);
+            if (layer_timing_ts) {
+                MTLCounterSampleBufferDescriptor* d = [MTLCounterSampleBufferDescriptor new];
+                d.counterSet = layer_timing_ts_set;
+                d.storageMode = MTLStorageModeShared;
+                d.sampleCount = NSUInteger(2 * cfg.num_layers);
+                d.label = @"ds41-layer-timing";
+                NSError* err = nil;
+                layer_csb = [mtl.device newCounterSampleBufferWithDescriptor:d error:&err];
+                layer_gpu = layer_csb != nil;
+            }
+            layer_fallback = !layer_gpu;
+        }
+        // LAYER_TIMING_END
         for (int i = 0; i < cfg.num_layers; ++i) {
             if (i == 8 && M >= 4096u && encoder_checkpoint && !is_tree &&
                 !has_img_in_chunk && !return_all_logits && !mtl.ordered &&
@@ -6142,6 +6222,8 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                 enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             }
             // Split CB before Layer 1 (wait L1 Engram) and Layer 14 (wait L14 Engram)!
+            // Fallback layer timing already commits and waits after each layer;
+            // these splits stay in place so the Engram waits are still encoded.
             if (i == 1 && overlap_l1) {
                 [enc endEncoding];
                 [cb commit];
@@ -6155,6 +6237,9 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
                 [cb encodeWaitForEvent:chunk_event14 value:l14_ev];
                 enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             }
+            if (layer_gpu)
+                [enc sampleCountersInBuffer:layer_csb atSampleIndex:NSUInteger(2 * i) withBarrier:YES];
+            const uint64_t layer_fb_t0 = layer_fallback ? layer_now_us() : 0;
             const auto& L = layers[i];
             auto& C = kv_caches[i];
             id<MTLBuffer> freqs = (L.compress_ratio > 0) ? freqs_comp : freqs_swa;
@@ -6846,6 +6931,14 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
             }
             std::swap(cur_h, nxt_h);
             std::swap(cur_pre, nxt_pre);
+            // LAYER_TIMING_BEGIN
+            if (layer_gpu)
+                [enc sampleCountersInBuffer:layer_csb atSampleIndex:NSUInteger(2 * i + 1) withBarrier:YES];
+            if (layer_fallback) {
+                layer_split_wait(mtl, enc, cb);
+                layer_us[size_t(i)] = layer_now_us() - layer_fb_t0;
+            }
+            // LAYER_TIMING_END
         }
 
         if (!ced_encoder_only && has_mtp && seed_mtp_kv) {
@@ -7013,6 +7106,41 @@ int32_t DS41Engine::forward(const int32_t* token_ids, uint32_t M, uint32_t start
             wait_engram_prefetch();
             return -1;
         }
+        // LAYER_TIMING_BEGIN
+        if (layer_timed) {
+            const uint32_t fwd = ++layer_timing_fwd;
+            if (layer_gpu) {
+                NSData* data = [layer_csb resolveCounterRange:NSMakeRange(0, NSUInteger(2 * cfg.num_layers))];
+                if (data && data.length >= sizeof(MTLCounterResultTimestamp) * size_t(2 * cfg.num_layers)) {
+                    const auto* ts = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
+                    for (int i = 0; i < cfg.num_layers; ++i) {
+                        const uint64_t a = ts[2 * i].timestamp, b = ts[2 * i + 1].timestamp;
+                        layer_us[size_t(i)] = (a != MTLCounterErrorValue && b != MTLCounterErrorValue && b >= a)
+                            ? (b - a) / 1000u : 0u;
+                    }
+                } else {
+                    std::fprintf(stderr, "[layer] fwd=%u GPU timestamp resolve failed\n", fwd);
+                }
+            }
+            uint64_t sum = 0;
+            for (int i = 0; i < cfg.num_layers; ++i) {
+                const uint64_t us = layer_us[size_t(i)];
+                sum += us;
+                // Distinct routed experts would need a GPU readback of the routing
+                // tables, so report dispatched expert assignments (rows * topk).
+                const uint64_t experts = uint64_t(M) * uint64_t(layers[size_t(i)].topk_experts);
+                std::printf("[layer] fwd=%u layer=%d rows=%u us=%llu unique_experts=%llu\n",
+                            fwd, i, M, (unsigned long long)us, (unsigned long long)experts);
+            }
+            const uint64_t total_us = layer_now_us() -
+                uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(t0.time_since_epoch()).count());
+            const uint64_t outside_us = total_us >= sum ? total_us - sum : 0u;
+            std::printf("[layer] fwd=%u rows=%u layers_us=%llu total_us=%llu outside_us=%llu\n",
+                        fwd, M, (unsigned long long)sum, (unsigned long long)total_us,
+                        (unsigned long long)outside_us);
+            std::fflush(stdout);
+            }
+        // LAYER_TIMING_END
         if(scoresIndexed && short113){
             auto list=static_cast<ScoreIndex*>(scoreIndex.contents);
             auto out=static_cast<int32_t*>(b_argmax.contents);
@@ -7568,6 +7696,7 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
     if (len == 0 || len > seq.size()) return;
     std::vector<ImageSpanSig> prefix_imgs;
     if (!extract_img_prefix_sigs(img_sigs, len, prefix_imgs)) return;
+    const uint64_t floor_save_t0 = floor.on ? FloorTiming::now_us() : 0;
     @autoreleasepool {
         KVSnapshot snap;
         snap.tokens.assign(seq.begin(), seq.begin() + len);
@@ -7633,6 +7762,10 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
         }
         snap.used = kv_now_s();
         kv_snapshots.push_back(std::move(snap));
+        if (floor.on) {
+            floor.save_copy_us += FloorTiming::now_us() - floor_save_t0;
+            ++floor.saved;
+        }
 
         // Bound the hot snapshot pool by count and bytes, reserving pinned prefixes.
         auto snap_gpu_bytes = [](const KVSnapshot& s) -> size_t {
@@ -7644,6 +7777,8 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
         constexpr size_t MAX_PINNED = 8;
         constexpr size_t MAX_GPU_BYTES = 36ULL << 30;
 
+        const uint64_t floor_evict_t0 = floor.on ? FloorTiming::now_us() : 0;
+        const uint64_t floor_write_before = floor.on ? floor.write_us : 0;
         size_t pinned_cnt = 0, total_gpu_bytes = 0;
         for (const auto& s : kv_snapshots) {
             if (s.pinned) ++pinned_cnt;
@@ -7673,6 +7808,11 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
             total_gpu_bytes -= snap_gpu_bytes(kv_snapshots[victim]);
             kv_disk_spill(kv_snapshots[victim]);
             kv_snapshots.erase(kv_snapshots.begin() + victim);
+        }
+        if (floor.on) {
+            const uint64_t cap_us = FloorTiming::now_us() - floor_evict_t0;
+            const uint64_t write_us = floor.write_us - floor_write_before;
+            floor.evict_us += cap_us > write_us ? cap_us - write_us : 0;
         }
     }
 }
@@ -7719,6 +7859,7 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
     uint32_t best_len = 0;
     kv_disk_last = 0;
     std::vector<ImageSpanSig> prefix_imgs;
+    const uint64_t floor_find_t0 = floor.on ? FloorTiming::now_us() : 0;
     for (int idx = 0; idx < (int)kv_snapshots.size(); ++idx) {
         const auto& s = kv_snapshots[idx];
         uint32_t L = (uint32_t)s.tokens.size();
@@ -7731,6 +7872,7 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
         best_idx = idx;
         best_len = L;
     }
+    if (floor.on) floor.find_us += FloorTiming::now_us() - floor_find_t0;
     // A file on disk may hold a longer prefix than memory does. The loaded
     // snapshot joins the pool and takes the same restore path as any other.
     auto try_disk = [&](uint32_t min_len) -> bool {
@@ -7771,6 +7913,8 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
         try_disk(best_len + 1u);
     }
     @autoreleasepool {
+        const uint64_t floor_restore_t0 = floor.on ? FloorTiming::now_us() : 0;
+        uint64_t floor_mtl_us = 0;
         // Move matched snapshot to MRU tail
         if (best_idx + 1 < (int)kv_snapshots.size()) {
             KVSnapshot tmp = std::move(kv_snapshots[best_idx]);
@@ -7799,6 +7943,7 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
             }
         }
         static const int kv_src_layers[4] = {2, 8, 14, 20};
+        const uint64_t floor_mtl_t0 = floor.on ? FloorTiming::now_us() : 0;
         id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         bool did_blit = false;
@@ -7816,11 +7961,19 @@ uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids,
             [cb commit]; [cb waitUntilCompleted];
             if (!check_cb_done(cb, "restore blit")) return 0;
         }
+        if (floor.on) {
+            floor_mtl_us = FloorTiming::now_us() - floor_mtl_t0;
+            floor.mtl_copy_us += floor_mtl_us;
+        }
 
         live_tokens = snap.tokens;
         wait_engram_prefetch();
         engram.reset();
         engram.update_tokens(snap.tokens.data(), best_len, 0);
+        if (floor.on) {
+            floor.restore_us += FloorTiming::now_us() - floor_restore_t0 - floor_mtl_us;
+            floor.restored = best_len;
+        }
         return best_len;
     }
 }
@@ -8032,6 +8185,7 @@ id<MTLBuffer> DS41Engine::kv_disk_serialize(const KVSnapshot& snap) const {
 }
 
 bool DS41Engine::kv_disk_store(KVSnapshot& snap, bool wait) {
+    FloorTimer floor_timer(*this, floor.write_us);
     if (!kv_disk_on || snap.tokens.empty() || !snap.img_sigs.empty()) return false;
     if (uint64_t(snap.tokens.size()) >= cfg.max_seq_len) return false;
     if (!snap.disk_path.empty()) return true;
@@ -8148,6 +8302,7 @@ bool DS41Engine::kv_disk_store(KVSnapshot& snap, bool wait) {
         if (!ok) snap.disk_path.clear();
         return ok;
     } else {
+        if (floor.on) ++floor.spills;
         ++kv_disk_inflight;
         std::thread([this, body = std::move(body), finish = std::move(finish)]() mutable {
             @autoreleasepool {
@@ -8162,6 +8317,7 @@ bool DS41Engine::kv_disk_store(KVSnapshot& snap, bool wait) {
 }
 
 bool DS41Engine::kv_disk_load(const KvDiskEntry& e, KVSnapshot& snap, KvReadFailure& failure) {
+    FloorTimer floor_timer(*this, floor.read_us);
     failure = {};
     kv_disk_last = 0;
     const int fd = ::open(e.path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
@@ -8268,6 +8424,7 @@ bool DS41Engine::kv_disk_load(const KvDiskEntry& e, KVSnapshot& snap, KvReadFail
 bool DS41Engine::kv_disk_find(const std::vector<int32_t>& prompt_ids, uint32_t min_len,
                               uint32_t max_len, bool need_mtp, KvDiskEntry& match) {
     if (!kv_disk_on || !min_len || min_len > max_len) return false;
+    FloorTimer floor_timer(*this, floor.find_us);
     std::lock_guard<std::mutex> lk(kv_disk_mu);
     const KvDiskEntry* best = nullptr;
     for (const auto& e : kv_disk_index) {

@@ -9,6 +9,7 @@ def parse(data):return json.loads(run('parse',data))
 def args(data):return json.loads(parse(data)[0]['function']['arguments'])
 def param(name,value,string=True):return f'<｜DSML｜ parameter name="{name}" string="{str(string).lower()}">{value}</｜DSML｜ parameter>'
 def block(body,name='synthetic_tool'):return f'<｜DSML｜ calls><｜DSML｜ invoke name="{name}">{body}</｜DSML｜ invoke></｜DSML｜ calls>'
+def reasoning_with_tool():return '\x03planning ☃. '+block(param('question','old?'))+'\x02'
 class Protocol(unittest.TestCase):
  def test_simple_string(self):self.assertEqual(args(block(param('question','What is 2+2?'))),{'question':'What is 2+2?'})
  def test_nested_json(self):
@@ -170,4 +171,42 @@ class Protocol(unittest.TestCase):
   for token in [b'\x02',b'\x03']:
    value=json.loads(run('token-stream',b'aa'+token,3))
    self.assertEqual(value['finish_reason'],'length');self.assertEqual(value['error_code'],'')
+ def test_budget_truncated_marker_after_reasoning_tool(self):
+  head=reasoning_with_tool()+'New answer. '
+  for pipe in ('｜','|'):
+   data=head+block(param('question','new?')).replace('｜',pipe)
+   for cut in (f'<{pipe}DSML',f'<{pipe}DSML{pipe} ca',f'<{pipe}DSML{pipe} calls>'):
+    with self.subTest(cut=cut):
+     self.assertTrue(data.startswith(head+cut))
+     value=json.loads(run('token-stream',data,len((head+cut).encode())))
+     self.assertEqual(value['finish_reason'],'length');self.assertEqual(value['error_code'],'')
+     self.assertEqual(value['calls'],[]);self.assertEqual(value['content'],'New answer. ')
+ def test_budget_before_recognizable_marker_never_recovers_reasoning(self):
+  # The final think token, ordinary prose and very short tag prefixes
+  # must not turn a budget exit into a successful earlier invocation.
+  for content in ('','Plain text','<','<|D','<｜DS'):
+   with self.subTest(content=content):
+    prefix=reasoning_with_tool()+content
+    value=json.loads(run('token-stream',prefix+'more',len(prefix.encode())))
+    self.assertEqual(value['finish_reason'],'length');self.assertEqual(value['error_code'],'')
+    self.assertEqual(value['calls'],[]);self.assertEqual(value['content'],content)
+ def test_truncated_utf8_after_reasoning_call_is_still_an_error(self):
+  data=reasoning_with_tool().encode()+b'<\xef\xbd\x9cDSML\xef\xbd'
+  value=json.loads(run('token-stream',data,len(data)))
+  self.assertEqual(value['error_code'],'invalid_utf8');self.assertEqual(value['calls'],[])
+ def test_uncapped_incomplete_marker_still_errors(self):
+  value=json.loads(run('token-stream',reasoning_with_tool()+'Final answer <｜DSML'))
+  self.assertEqual(value['error_code'],'inference_tool_protocol_error');self.assertEqual(value['finish_reason'],'error')
+  self.assertEqual(value['calls'],[]);self.assertEqual(value['content'],'Final answer ')
+ def test_complete_content_call_wins_over_reasoning_tool(self):
+  data=reasoning_with_tool()+'New answer. '+block(param('question','new?'))
+  value=json.loads(run('token-stream',data,len(data.encode())))
+  self.assertEqual(value['error_code'],'');self.assertEqual(value['finish_reason'],'tool_calls')
+  self.assertEqual(value['content'],'New answer. ');self.assertEqual(len(value['calls']),1)
+  self.assertEqual(json.loads(value['calls'][0]['function']['arguments']),{'question':'new?'})
+ def test_reasoning_tool_recovered_when_uncapped(self):
+  value=json.loads(run('token-stream',reasoning_with_tool()+'All done. '))
+  self.assertEqual(value['error_code'],'');self.assertEqual(value['finish_reason'],'tool_calls')
+  self.assertEqual(len(value['calls']),1);self.assertEqual(json.loads(value['calls'][0]['function']['arguments']),{'question':'old?'})
+  self.assertNotIn('DSML',value['reasoning'])
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -283,7 +283,31 @@ static void exercise(const ds41::BPETokenizer& tok, float temp, int cancel, bool
                 temp,cancel,int(fail),int(cache),e.batches,e.odd[0],e.odd[1]);
 }
 
+// Pin the reserved positions in run_generate's pos + 14 sequence guard.
+constexpr unsigned sequence_margin = 14;
 #include "http_handler.inc"
+
+// All three cases finish with the same remaining sequence space. Actual
+// EOS and configured stops still allow recovery of a reasoning call.
+static void test_reasoning_boundary(ds41::BPETokenizer tok) {
+    tok.id_to_str['Z']=R"(<|DSML| calls><|DSML| invoke name="lookup_alpha"></|DSML| invoke></|DSML| calls>)";
+    enum Exit { Guard, Eos, Stop };
+    for (auto exit : {Guard,Eos,Stop}) {
+        Scripted eng(false);
+        eng.script[0]=exit==Stop ? Tokens{'Z',end_thought,'!'} : Tokens{'Z'};
+        eng.cfg.max_seq_len=prompt_len[0]+sequence_margin+(exit==Guard ? 0 : exit==Eos ? 1 : 2);
+        const auto next_id=g_call_counter.load();
+        auto st=run_generate(eng,tok,Tokens(prompt_len[0],'A'),3,0.f,1.f,true,false,true,{"!"},nullptr);
+        assert(st.completion_tokens==(exit==Stop ? 3 : 1) && !st.cancelled && st.content.empty());
+        assert(g_call_counter.load()==next_id+unsigned(exit!=Guard));
+        if (exit!=Guard) {
+            assert(st.finish_reason=="tool_calls" && st.tool_calls.size()==1 &&
+                   st.tool_calls[0].name=="lookup_alpha" && st.error_code.empty());
+        } else {
+            assert(st.tool_calls.empty() && st.error_code=="inference_tool_protocol_error");
+        }
+    }
+}
 
 int main() {
     @autoreleasepool {
@@ -306,6 +330,10 @@ int main() {
         exercise(tok,1.f,-1,false,FollowUp);
         exercise(tok,1.f,-1,false,Replay);
         test_stream_buffer();
+        test_reasoning_boundary(tok);
+        for (auto cutoff : {Cutoff::Output, Cutoff::EarlyOutput, Cutoff::Sequence})
+            for (bool responses : {false,true})
+                for (bool stream : {false,true}) test_truncated_tool(tok,responses,stream,cutoff);
         const auto ready=test_http(tok,true,true);
         test_http(tok,true,false);
         test_http(tok,false,false);

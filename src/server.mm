@@ -1640,6 +1640,7 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
     bool in_dsml = false;
     bool loop_broken = false;
     bool requested_stop = false;
+    bool sequence_exhausted = false;
     bool regime_reset_req = false;
     std::string pending_content;
     std::string pending_content_utf8;
@@ -1976,7 +1977,12 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
         }
     };
     bool allow_tree = opts.sample_tree > 0 || (greedy && opts.sample_tree == 0);
-    while (keep_going && st.completion_tokens < max_tokens && pos + 14 < eng.cfg.max_seq_len) {
+    while (keep_going && st.completion_tokens < max_tokens) {
+        // EOS or a configured stop can leave the same final position.
+        if (pos + 14 >= eng.cfg.max_seq_len) {
+            sequence_exhausted = true;
+            break;
+        }
         if (stopped()) return st;
         if (offer_turn() && stopped()) return st;
         if (eng.gpu_context_failed) {
@@ -2667,11 +2673,9 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
     // inference request, even when earlier valid prose was already streamed.
     flush_reasoning();
     if (!pending_content_utf8.empty()) mark_generation_error(st, "invalid_utf8");
-    if (!in_dsml && (pending_content.find("<｜DSML") != std::string::npos ||
-                     pending_content.find("<|DSML") != std::string::npos)) {
-        if (st.finish_reason != "length") mark_generation_error(st, "inference_tool_protocol_error");
-        pending_content.clear();
-    }
+    bool rejected_tool = !in_dsml && (pending_content.find("<｜DSML") != std::string::npos ||
+                                     pending_content.find("<|DSML") != std::string::npos);
+    if (rejected_tool) pending_content.clear();
     if (st.error_code.empty() && !in_dsml && !pending_content.empty()) {
         st.content += pending_content;
         if (on_piece) on_piece(pending_content, false);
@@ -2680,20 +2684,27 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
     if (!in_dsml && st.tool_calls.empty()) {
         size_t dp = find_dsml_open(st.reasoning);
         if (dp != std::string::npos) {
-            dsml_raw = st.reasoning.substr(dp);
+            // A budget can cut off the answer before even the first marker
+            // byte. Never turn an earlier reasoning proposal into a call then.
+            if (st.finish_reason == "length" || sequence_exhausted) rejected_tool = true;
+            if (!rejected_tool && st.error_code.empty()) {
+                dsml_raw = st.reasoning.substr(dp);
+                in_dsml = true;
+            }
             st.reasoning.resize(dp);
-            in_dsml = true;
         }
     }
     if (in_dsml && st.error_code.empty()) {
         st.tool_calls = parse_dsml_tool_calls(dsml_raw);
         if (!st.tool_calls.empty()) st.finish_reason = "tool_calls";
-        else if (st.finish_reason != "length") mark_generation_error(st, "inference_tool_protocol_error");
+        else rejected_tool = true;
     }
+    if (rejected_tool && st.finish_reason != "length")
+        mark_generation_error(st, "inference_tool_protocol_error");
     if (!st.error_code.empty()) st.tool_calls.clear();
 
     if (stopped()) return st;
-    if(hints && !st.cancelled && st.error_code.empty() && !loop_broken){
+    if(hints && !st.cancelled && st.error_code.empty() && !loop_broken && !rejected_tool){
         // Another turn can move/evict a snapshot or update its predictor
         // during a yield. Never retain a pointer into the LRU across a turn.
         for(auto& snap:eng.kv_snapshots) {
@@ -2705,8 +2716,9 @@ static GenStats run_generate(Engine& eng, const ds41::BPETokenizer& tok,
         }
     }
     // Save end-of-generation snapshot so next turn reuses BOTH prompt AND assistant response!
-    // Never cache a degenerate repetition-loop tail into the KV pool.
-    if (use_prefix_cache && !st.cancelled && st.error_code.empty() && !loop_broken && history.size() == size_t(pos) && pos > prompt_ids.size()) {
+    // A rejected tool can have a normal length finish and no error code.
+    if (use_prefix_cache && !st.cancelled && st.error_code.empty() && !loop_broken && !rejected_tool &&
+        history.size() == size_t(pos) && pos > prompt_ids.size()) {
         if (use_mtp && eng.has_mtp && pending_mh_cnt) eng.flush_mtp(pending_mh_cnt,pending_mh_base);
         eng.save_kv_snapshot(history, pos, mtp_kv_valid, false, img_sigs_ptr);
     }

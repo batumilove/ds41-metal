@@ -69,6 +69,87 @@ struct TestTokenizer : ds41::BPETokenizer {
     }
 };
 
+static std::string read_response(int fd) {
+    std::string out;
+    char buf[8192];
+    ssize_t n;
+    while ((n=::recv(fd,buf,sizeof(buf),0))>0) out.append(buf,n);
+    assert(n==0);
+    ::close(fd);
+    return out;
+}
+
+enum class Cutoff { Output, EarlyOutput, Sequence };
+
+// A valid proposal in reasoning is followed by a different, truncated
+// answer. Neither the wire format nor a Responses continuation may act on it.
+static void test_truncated_tool(const ds41::BPETokenizer& base, bool responses, bool stream, Cutoff cutoff) {
+    Scripted eng(false);
+    auto& cfg=eng.cfg;
+    TestTokenizer tok{base};
+    const bool use_mtp=true, pair_enabled=false;
+    const std::string api_key;
+    const std::vector<std::string> model_aliases;
+    Gate infer_gate;
+    DualPairCoordinator dual_coordinator;
+    #include "client-handler.inc"
+
+    const std::string old_call=R"(<|DSML| calls><|DSML| invoke name="lookup_alpha"></|DSML| invoke></|DSML| calls>)";
+    auto& script=eng.script[0];
+    script.assign(old_call.begin(),old_call.end());
+    script.push_back(end_thought);
+    const bool guard=cutoff==Cutoff::Sequence;
+    const bool early=cutoff!=Cutoff::Output;
+    const std::string answer=early ? "Answer <|D" : "Answer <|DSML";
+    script.insert(script.end(),answer.begin(),answer.end());
+    // The first token is emitted before advancing the sequence position.
+    if (guard) cfg.max_seq_len=prompt_len[0]+script.size()-1+sequence_margin;
+    const auto cap=std::to_string(script.size()+(guard ? 2 : 0));
+    script.push_back(early ? 'S' : '|');
+    const auto next_id=g_call_counter.load();
+    std::string body=responses ? R"({"input":"test","max_output_tokens":)" :
+        R"({"messages":[{"role":"user","content":"test"}],"max_tokens":)";
+    body+=cap+R"(,"temperature":0,"stream":)"+(stream ? "true" : "false")+
+        R"(,"tools":[{"type":"function","function":{"name":"lookup_alpha","parameters":{"type":"object"}}}]})";
+    const std::string path=responses ? "/v1/responses" : "/v1/chat/completions";
+    int fd[2];
+    assert(!::socketpair(AF_UNIX,SOCK_STREAM,0,fd));
+    std::thread handler(handle_client,fd[0]);
+    assert(send_all(fd[1],"POST "+path+" HTTP/1.1\r\nContent-Length: "+std::to_string(body.size())+"\r\n\r\n"+body));
+    const auto reply=read_response(fd[1]);
+    handler.join();
+    auto has=[&](const std::string& field) { return reply.find(field)!=std::string::npos; };
+    assert(reply.starts_with(guard && !stream ? "HTTP/1.1 502 Bad Gateway\r\n" : "HTTP/1.1 200 OK\r\n"));
+    assert(g_call_counter.load()==next_id && !has("\"tool_calls\"") && !has("\"function_call\""));
+    assert(!has("response.function_call_arguments.") && has("\"error\"")==guard);
+    if (guard) {
+        assert(has("\"code\":\"inference_tool_protocol_error\"") && resp_store.empty());
+        if (responses) {
+            assert(has("\"status\":\"failed\"") && has("\"output\":[]"));
+            assert(has("event: response.failed\n")==stream && !has("event: response.completed\n"));
+        } else {
+            assert(has("data: [DONE]")==stream && !has("\"finish_reason\":\"tool_calls\""));
+        }
+    } else if (responses) {
+        assert(has("\"status\":\"incomplete\"") && has("\"output_tokens\":"+cap+","));
+        assert(has("event: response.incomplete\n")==stream && !has("event: response.completed\n"));
+        assert(resp_store.size()==1 && !resp_store.back().messages.empty());
+        const auto& last=resp_store.back().messages.back();
+        assert(last.role=="assistant" && last.content==(early ? answer : "Answer ") && last.tool_calls.empty() &&
+               last.reasoning_content.empty());
+    } else {
+        assert(has("\"finish_reason\":\"length\"") && has("\"completion_tokens\":"+cap+","));
+        assert(has("data: [DONE]")==stream);
+    }
+    auto state=infer_gate.status();
+    assert(state.finished==unsigned(!guard) && state.errors==unsigned(guard) && !state.cancelled && !state.finishing &&
+           !state.active && !state.queued && !state.paused);
+    // Preserve prefix reuse without seeding later proposals from a rejected call.
+    assert(!eng.kv_snapshots.empty());
+    for (const auto& snap : eng.kv_snapshots)
+        assert(snap.tokens.size()<prompt_len[0] && !snap.transitions);
+}
+
 using SsePrefixes = std::array<std::string,2>;
 static SsePrefixes test_http(const ds41::BPETokenizer& base, bool enable, bool both_stream,
                              int half_close=-1, bool fail=false, int slow=-1, bool drop=false) {
@@ -94,15 +175,6 @@ static SsePrefixes test_http(const ds41::BPETokenizer& base, bool enable, bool b
     assert(pair_enabled==enable);
     #include "client-handler.inc"
 
-    auto read_response=[](int fd) {
-        std::string out;
-        char buf[8192];
-        ssize_t n;
-        while ((n=::recv(fd,buf,sizeof(buf),0))>0) out.append(buf,n);
-        assert(n==0);
-        ::close(fd);
-        return out;
-    };
     auto contains=[](const std::string& s, const std::string& sub) { return s.find(sub)!=std::string::npos; };
     // Hold admission until both handlers are queued, without sleeps.
     assert(infer_gate.try_lock());

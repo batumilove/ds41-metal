@@ -17,6 +17,19 @@ seeded runs must reproduce serial text and arguments. A changed final
 input token exercises warm follow-ups. Exact replays can use only cached
 predictions and legitimately produce zero paired steps.
 
+The truncation cases put a complete tool block in reasoning before a
+partial answer. An output cap must return Chat `length` or Responses
+`incomplete`. When the sequence guard stops a shorter prefix, the server
+must return `inference_tool_protocol_error` via HTTP 502 or a stream error.
+Neither path may assign a tool ID, emit a call, store it for continuation
+or train transition hints on the rejected output. The tests exercise both
+APIs in JSON and SSE modes over private socket pairs and check request
+accounting and prefix snapshots. A separate test leaves the same space
+at the sequence boundary with three different exits. Only actual EOS
+and configured stops permit recovery of the reasoning call.
+The [protocol suite](reliability/README.md) checks tag spellings, byte
+boundaries, UTF-8 errors and complete answer calls on the final token.
+
 The same test runs the server's HTTP handler over local socket pairs
 with two SSE clients, a mix of SSE and JSON, and batching disabled.
 It half-closes either stream during verification and checks that the
